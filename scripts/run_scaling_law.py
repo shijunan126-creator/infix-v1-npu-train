@@ -25,7 +25,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--eval-interval", type=int, default=48)
     p.add_argument("--eval-batches", type=int, default=64)
     p.add_argument("--eval-mbs", type=int, default=2)
-    p.add_argument("--router-bias-gamma", type=float, default=0.01)
+    p.add_argument("--router-bias-gamma", type=float, default=0.003)
     p.add_argument("--warmup-ratio", type=float, default=0.05)
     p.add_argument("--weight-decay", type=float, default=0.1)
     p.add_argument("--log-every", type=int, default=16)

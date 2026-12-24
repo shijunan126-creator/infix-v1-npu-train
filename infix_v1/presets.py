@@ -76,6 +76,20 @@ SCALING_PRESETS: dict[str, dict[str, Any]] = {
         "default_mbs": 4,
         "default_ga": 4,
     },
+    "xs10": {
+        "num_hidden_layers": 10,
+        "hidden_size": 512,
+        "intermediate_size": 1792,
+        "num_attention_heads": 8,
+        "num_key_value_heads": 1,
+        "swa_num_attention_heads": 10,
+        "swa_num_key_value_heads": 2,
+        "moe_intermediate_size": 192,
+        "shared_expert_intermediate_size": 192,
+        "default_lr": 5.2e-4,
+        "default_mbs": 4,
+        "default_ga": 4,
+    },
     "s10": {
         "num_hidden_layers": 10,
         "hidden_size": 768,
@@ -120,7 +134,9 @@ SCALING_PRESETS: dict[str, dict[str, Any]] = {
     },
 }
 
-PRESET_ORDER = ["xs", "sm", "s10", "md", "mini"]
+PRESET_ORDER = ["xs", "sm", "xs10", "s10", "md", "mini"]
+ISO_10L_PRESETS = ["xs10", "s10", "md", "mini"]
+CONTROL_6L_PRESETS = ["xs", "sm"]
 
 
 def get_preset(name: str) -> dict[str, Any]:

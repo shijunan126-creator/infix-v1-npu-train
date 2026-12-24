@@ -181,7 +181,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--warmup-steps", type=int, default=None)
     p.add_argument("--weight-decay", type=float, default=0.1)
     p.add_argument("--max-grad-norm", type=float, default=1.0)
-    p.add_argument("--router-bias-gamma", type=float, default=0.01)
+    p.add_argument("--router-bias-gamma", type=float, default=0.003)
     p.add_argument("--grad-checkpointing", action="store_true")
     p.add_argument("--attn-impl", type=str, default="npu_fusion_attention")
     p.add_argument("--eval-interval", type=int, default=0, help="Evaluate every N steps (0 disables)")
