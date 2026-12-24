@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+
+# Data & Checkpoints (do not commit large binaries)
+data/
+ckpt-*/
+*.safetensors
+*.bin
+*.parquet
+*.pt
+
+# Logs & OS
+*.log
+.DS_Store
+Thumbs.db
