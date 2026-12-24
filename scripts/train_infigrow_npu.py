@@ -28,6 +28,7 @@ from infix_v1.growth import (  # noqa: E402
     grow_topk,
     verify_fp32_guard,
 )
+from infix_v1.muon import BF16MasterMuon  # noqa: E402
 from infix_v1.presets import PRESET_ORDER, build_infix_config, get_preset  # noqa: E402
 
 
@@ -60,14 +61,56 @@ class BF16MasterAdamW:
             wd = 0.0 if no_wd else weight_decay
             self.entries.append((name, p, master, m, v, wd))
 
-    def export_state_by_name(self) -> dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
-        return {name: (master, m, v) for name, _, master, m, v, _ in self.entries}
+    def param_group_summary(self) -> dict:
+        adamw_numel = sum(p.numel() for _, p, _, _, _, _ in self.entries)
+        return {
+            "optimizer": "adamw",
+            "adamw_tensors": len(self.entries),
+            "adamw_params": int(adamw_numel),
+        }
+
+    def export_state_by_name(self) -> dict[str, tuple]:
+        return {name: ("adamw", master, m, v) for name, _, master, m, v, _ in self.entries}
+
+    def clone_from_migrated_state(
+        self,
+        named_params,
+        migrated_state: dict[str, tuple],
+        step_count: int,
+    ) -> "BF16MasterAdamW":
+        return self.__class__.from_migrated_state(
+            named_params,
+            migrated_state,
+            step_count=step_count,
+            lr=self.lr,
+            betas=(self.beta1, self.beta2),
+            eps=self.eps,
+            weight_decay=self.weight_decay,
+        )
+
+    @torch.no_grad()
+    def expand_param_dim0(self, name: str, new_param, src_indices: torch.Tensor) -> None:
+        for idx, (ename, old_p, old_master, old_m, old_v, wd) in enumerate(self.entries):
+            if ename == name:
+                old_n = old_p.shape[0]
+                add_n = src_indices.shape[0]
+                new_shape = (old_n + add_n, *old_p.shape[1:])
+                new_master = new_param.detach().float().clone()
+                new_master[:old_n].copy_(old_master)
+                new_m = torch.zeros(new_shape, dtype=old_m.dtype, device=old_m.device)
+                new_m[:old_n].copy_(old_m)
+                new_v = torch.empty(new_shape, dtype=old_v.dtype, device=old_v.device)
+                new_v[:old_n].copy_(old_v)
+                new_v[old_n:].copy_(old_v.index_select(0, src_indices))
+                self.entries[idx] = (name, new_param, new_master, new_m, new_v, wd)
+                return
+        raise KeyError(f"Parameter {name!r} not found in BF16MasterAdamW")
 
     @classmethod
     def from_migrated_state(
         cls,
         named_params,
-        migrated_state: dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+        migrated_state: dict[str, tuple],
         step_count: int,
         lr: float,
         betas: tuple[float, float],
@@ -84,7 +127,11 @@ class BF16MasterAdamW:
         for name, p in named_params:
             if not p.requires_grad:
                 continue
-            master, m, v = migrated_state[name]
+            item = migrated_state[name]
+            if item[0] == "adamw":
+                _, master, m, v = item
+            else:
+                master, m, v = item
             master.requires_grad = False
             no_wd = p.ndim < 2 or "norm" in name or "softmax_offset" in name or "bias" in name
             wd = 0.0 if no_wd else weight_decay
@@ -247,6 +294,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--max-grad-norm", type=float, default=1.0)
     p.add_argument("--router-bias-gamma", type=float, default=0.003)
     p.add_argument("--noise-scale", type=float, default=0.01)
+    p.add_argument("--optimizer", choices=["adamw", "muon"], default="adamw")
+    p.add_argument("--muon-momentum", type=float, default=0.95)
+    p.add_argument("--muon-ns-steps", type=int, default=5)
+    p.add_argument("--muon-lr-mult", type=float, default=1.0)
+    p.add_argument("--no-nesterov", action="store_true")
     p.add_argument("--attn-impl", type=str, default="npu_fusion_attention")
     p.add_argument("--eval-interval", type=int, default=96)
     p.add_argument("--eval-batches", type=int, default=64)
@@ -303,9 +355,13 @@ def main() -> None:
             f"1-epoch guard: need {total_tokens_needed:,} tokens, but train.bin has only {len(train_tokens):,}."
         )
 
-    label = f"{args.preset}_{args.mode}"
+    if args.optimizer == "muon":
+        mode_tag = "static_muon_wsd" if args.mode == "static_wsd" else "infigrow_muon_wsd"
+        label = f"{args.preset}_{mode_tag}"
+    else:
+        label = f"{args.preset}_{args.mode}"
     print(
-        f"Run [{label}] data={data_meta.get('dataset')} train={len(train_tokens):,} val={len(val_tokens):,} "
+        f"Run [{label}] opt={args.optimizer} data={data_meta.get('dataset')} train={len(train_tokens):,} val={len(val_tokens):,} "
         f"using={total_tokens_needed:,} steps={total_steps} tok/step={tokens_per_step} "
         f"lr={lr_max:.2e}->{lr_min:.2e} warmup={args.warmup_steps} decay={decay_steps}",
         flush=True,
@@ -334,7 +390,19 @@ def main() -> None:
     model.to(device)
     model.train()
 
-    optimizer = BF16MasterAdamW(model.named_parameters(), lr=lr_max, weight_decay=args.weight_decay)
+    if args.optimizer == "muon":
+        optimizer = BF16MasterMuon(
+            model.named_parameters(),
+            lr=lr_max,
+            momentum=args.muon_momentum,
+            ns_steps=args.muon_ns_steps,
+            nesterov=not args.no_nesterov,
+            lr_mult=args.muon_lr_mult,
+            weight_decay=args.weight_decay,
+        )
+    else:
+        optimizer = BF16MasterAdamW(model.named_parameters(), lr=lr_max, weight_decay=args.weight_decay)
+    print(f"Optimizer summary [{label}]: {json.dumps(optimizer.param_group_summary())}", flush=True)
 
     def _refresh_layers():
         moe_l = [layer.moe for layer in model.model.layers if getattr(layer, "is_moe_layer", False)]
@@ -630,9 +698,15 @@ def main() -> None:
             "weight_decay": args.weight_decay,
             "router_bias_gamma": args.router_bias_gamma,
             "noise_scale": args.noise_scale if args.mode == "infigrow_wsd" else None,
+            "optimizer": args.optimizer,
+            "muon_momentum": args.muon_momentum if args.optimizer == "muon" else None,
+            "muon_ns_steps": args.muon_ns_steps if args.optimizer == "muon" else None,
+            "muon_lr_mult": args.muon_lr_mult if args.optimizer == "muon" else None,
+            "muon_nesterov": (not args.no_nesterov) if args.optimizer == "muon" else None,
             "attn_impl": args.attn_impl,
             "seed": args.seed,
         },
+        "optimizer_groups": optimizer.param_group_summary(),
         "flops_act": float(cum_flops_act),
         "flops_tot": float(cum_flops_tot),
         "train_loss_start": train_losses[0],

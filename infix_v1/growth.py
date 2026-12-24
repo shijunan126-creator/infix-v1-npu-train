@@ -164,7 +164,8 @@ def grow_experts(
     gen = torch.Generator(device=device)
     gen.manual_seed(int(seed))
 
-    entry_idx_by_name = {e[0]: idx for idx, e in enumerate(optimizer.entries)}
+    use_expand_method = hasattr(optimizer, "expand_param_dim0")
+    entry_idx_by_name = {} if use_expand_method else {e[0]: idx for idx, e in enumerate(optimizer.entries)}
     per_layer_hot_summary = []
 
     for count_i, (layer_idx, moe) in enumerate(moe_layers):
@@ -190,8 +191,11 @@ def grow_experts(
         )
         moe.gate = new_gate
         g_name = f"{prefix}.gate.weight"
-        g_idx = entry_idx_by_name[g_name]
-        optimizer.entries[g_idx] = _expand_opt_triplet(optimizer.entries[g_idx], moe.gate.weight, src_indices)
+        if use_expand_method:
+            optimizer.expand_param_dim0(g_name, moe.gate.weight, src_indices)
+        else:
+            g_idx = entry_idx_by_name[g_name]
+            optimizer.entries[g_idx] = _expand_opt_triplet(optimizer.entries[g_idx], moe.gate.weight, src_indices)
 
         # 2. Expand router_bias [E] (FP32, requires_grad=False, exact copy without noise)
         if moe.use_moe_router_bias:
@@ -213,10 +217,13 @@ def grow_experts(
             )
             setattr(moe, proj_name, new_proj)
             p_name = f"{prefix}.{proj_name}.weight"
-            p_idx = entry_idx_by_name[p_name]
-            optimizer.entries[p_idx] = _expand_opt_triplet(
-                optimizer.entries[p_idx], new_proj.weight, src_indices
-            )
+            if use_expand_method:
+                optimizer.expand_param_dim0(p_name, new_proj.weight, src_indices)
+            else:
+                p_idx = entry_idx_by_name[p_name]
+                optimizer.entries[p_idx] = _expand_opt_triplet(
+                    optimizer.entries[p_idx], new_proj.weight, src_indices
+                )
 
         moe.num_experts = int(new_num_experts)
         moe.last_expert_counts = None
@@ -256,6 +263,7 @@ def grow_depth_stack(
 
     old_state = old_optimizer.export_state_by_name()
     old_step_count = int(old_optimizer.step_count)
+    use_clone_method = hasattr(old_optimizer, "clone_from_migrated_state")
     opt_cls = type(old_optimizer)
     opt_lr = float(old_optimizer.lr)
     opt_betas = (float(old_optimizer.beta1), float(old_optimizer.beta2))
@@ -293,10 +301,26 @@ def grow_depth_stack(
             )
             new_p.data.copy_(old_p.data)
 
-    migrated_state: dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+    def _migrate_item(item: tuple, param: nn.Parameter, is_stacked: bool) -> tuple:
+        if item[0] == "muon":
+            _, old_master, old_buf = item
+            if is_stacked:
+                return ("muon", param.detach().float().clone(), torch.zeros_like(old_buf))
+            return ("muon", old_master.clone(), old_buf.clone())
+        if item[0] == "adamw":
+            _, old_master, old_m, old_v = item
+            if is_stacked:
+                return ("adamw", param.detach().float().clone(), torch.zeros_like(old_m), old_v.clone())
+            return ("adamw", old_master.clone(), old_m.clone(), old_v.clone())
+        # Legacy untagged 3-tuple (master, m, v)
+        old_master, old_m, old_v = item
+        if is_stacked:
+            return (param.detach().float().clone(), torch.zeros_like(old_m), old_v.clone())
+        return (old_master.clone(), old_m.clone(), old_v.clone())
+
+    migrated_state: dict[str, tuple] = {}
     for key in ("model.embed_tokens.weight", "model.norm.weight", "lm_head.weight"):
-        master, m, v = old_state[key]
-        migrated_state[key] = (master.clone(), m.clone(), v.clone())
+        migrated_state[key] = _migrate_item(old_state[key], new_params[key], is_stacked=False)
 
     for dst_idx, src_idx in enumerate(layer_map):
         is_stacked = dst_idx in STACKED_DEST_LAYERS_6_TO_10
@@ -307,33 +331,34 @@ def grow_depth_stack(
                 continue
             sub = name[len(new_prefix):]
             old_name = old_prefix + sub
-            old_master, old_m, old_v = old_state[old_name]
-            if is_stacked:
-                migrated_state[name] = (
-                    param.detach().float().clone(),
-                    torch.zeros_like(old_m),
-                    old_v.clone(),
-                )
-            else:
-                migrated_state[name] = (old_master.clone(), old_m.clone(), old_v.clone())
+            migrated_state[name] = _migrate_item(old_state[old_name], param, is_stacked=is_stacked)
 
     cast_infix_model_dtype(new_model, torch.bfloat16)
     verify_fp32_guard(new_model)
 
+    old_opt_template = old_optimizer if use_clone_method else None
     del old_state, old_params, old_model, old_optimizer
     if device.type == "npu":
         torch.npu.synchronize(device)
         torch.npu.empty_cache()
 
-    new_optimizer = opt_cls.from_migrated_state(
-        new_model.named_parameters(),
-        migrated_state,
-        step_count=old_step_count,
-        lr=opt_lr,
-        betas=opt_betas,
-        eps=opt_eps,
-        weight_decay=opt_wd,
-    )
+    if use_clone_method:
+        new_optimizer = old_opt_template.clone_from_migrated_state(
+            new_model.named_parameters(),
+            migrated_state,
+            step_count=old_step_count,
+        )
+        del old_opt_template
+    else:
+        new_optimizer = opt_cls.from_migrated_state(
+            new_model.named_parameters(),
+            migrated_state,
+            step_count=old_step_count,
+            lr=opt_lr,
+            betas=opt_betas,
+            eps=opt_eps,
+            weight_decay=opt_wd,
+        )
     del migrated_state
     if device.type == "npu":
         torch.npu.synchronize(device)

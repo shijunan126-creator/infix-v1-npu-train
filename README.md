@@ -16,6 +16,12 @@ Single-NPU (**Ascend 950PR**, 128 GiB HBM, CANN `9.3.0-beta.2`) training, verifi
   - **Static `md` + Cosine**: `val_loss = 4.42850` (`ppl = 83.81`)
   - **Static `md` + WSD**: **`4.21779`** (`ppl = 67.88`, `-0.2107` vs Cosine)
   - **InfiGrow 4-Stage + WSD** (`6L E=32 k=2 → G1(k=4) → G2(E=64 hot+0.01·σ) → G3(10L stack)`): **`4.08391`** (`ppl = 59.38`, **`-0.3446`** / **`36.85%` FLOPs saving** vs Cosine, **`-0.1339`** / **`9.83%` FLOPs saving** vs Static WSD, `55,967 tok/s`, `37.46 GiB` HBM).
+- **Full PACE (`InfiGrow + Muon + WSD`) 5-way Iso-FLOPs ablation (`md` `1.03B`, `C_act ≈ 7.945e16`, `results_muon/`)**:
+  - `Static AdamW + Cosine`: `4.42850` (`ppl = 83.81`)
+  - `Static AdamW + WSD`: `4.21779` (`ppl = 67.88`, `-0.2107`)
+  - `InfiGrow + AdamW + WSD`: `4.08391` (`ppl = 59.38`, `-0.3446`, `36.85%` FLOPs saving)
+  - `Static Muon + WSD`: **`3.85950`** (`ppl = 47.44`, **`-0.5690`**, **`56.17%` FLOPs saving** vs Cosine, **`-2.87 GiB` HBM**)
+  - **Full PACE (`InfiGrow + Muon + WSD`)**: **`3.79962`** (**`ppl = 44.68`**, **`-0.6289` / `-46.7%` PPL**, **`69.30%` FLOPs saving** vs Cosine, **`52.95%`** vs Static AdamW+WSD, **`34.60 GiB` HBM**).
 - Also preserves the initial **`16.78M`-token 6-model baseline** (with `6L` depth controls `xs`, `sm`) under `results/`.
 
 ![InfiX-V1 100.66M-Token Single-NPU Scaling Law Validation](results_100m/figures/infix_v1_scaling_law.png)
@@ -163,6 +169,38 @@ Implements the three core InfiGrow operators from InfiX-V1 (**PACE**) in [`infix
 
 ---
 
+### 4.4 Muon Optimizer & Full PACE (`InfiGrow + Muon + WSD`) Validation (`results_muon/`)
+
+Implements **hybrid Muon (quintic Newton-Schulz 5-step)** + AdamW in [`infix_v1/muon.py`](infix_v1/muon.py):
+- **Parameter routing (`md` `1.03B`)**:
+  - **Muon** (`97` tensors, `767.95M` params): all 2D hidden linears (attention `q/k/v/o`, dense MLP, shared expert) and batched 3D routed MoE expert tensors `[E, out, in]` (Nesterov momentum `0.95`, 5-step BF16 Newton-Schulz orthogonalization, Moonlight RMS-matched scaling `0.2 * sqrt(max(m, n))`).
+  - **AdamW** (`62` tensors, `265.38M` params): `embed_tokens`, `lm_head`, FP32 router `gate.weight`, 1D norms, and FP32 `softmax_offset`.
+- **Ascend 950PR kernel latency**: 2D `[1024, 3840]` **`0.54 ms`** (`sv ∈ [0.679, 1.146]`), batched 3D `[64, 384, 1024]` **`2.31 ms`** (`sv ∈ [0.681, 1.142]`); total optimizer overhead only **`~5%`** per step while cutting peak HBM by **`2.87–2.89 GiB`** (`buf` replaces AdamW's `(m, v)`).
+
+![InfiX-V1 5-Way Iso-FLOPs Ablation](results_muon/figures/infix_v1_muon_pace_comparison.png)
+
+#### 5-Way Iso-FLOPs Comparison (`md` `1.03B`, `C_act ≈ 7.945e16`)
+
+| Method | Optimizer | Steps | Tokens | $C_{\text{act}}$ | Val Loss | Val PPL | vs Cosine | FLOPs Saving vs Cosine | Train Wall | Avg tok/s | Peak HBM | MoE `max/mean` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Static AdamW + Cosine | `adamw` | `1536` | `100.66M` | `7.9457e16` | `4.42850` | `83.81` | — | — | `35.3 min` | `47,581` | `37.49 GiB` | `1.21` |
+| Static AdamW + WSD | `adamw` | `1536` | `100.66M` | `7.9457e16` | `4.21779` | `67.88` | `-0.21071` | — | `35.0 min` | `47,964` | `37.49 GiB` | `1.25` |
+| InfiGrow + AdamW + WSD | `adamw` | `1824` | `119.54M` | `7.9427e16` | `4.08391` | `59.38` | `-0.34459` | `36.85%` | `37.0 min` | `55,967` | `37.46 GiB` | `1.38` |
+| Static Muon + WSD | `muon` | `1536` | `100.66M` | `7.9457e16` | **`3.85950`** | **`47.44`** | **`-0.56900`** | **`56.17%`** | `37.2 min` | `45,129` | **`34.62 GiB`** | `1.52` |
+| **Full PACE (InfiGrow + Muon + WSD)** | `muon` | `1824` | `119.54M` | `7.9427e16` | **`3.79962`** | **`44.68`** | **`-0.62888`** | **`69.30%`** | `39.1 min` | `53,091` | **`34.60 GiB`** | `1.63` |
+
+#### Pairwise Compute Savings & Growth Continuity (`Full PACE`)
+
+- **FLOPs saved by `Full PACE`**: **`69.30%`** vs Static AdamW+Cosine · **`52.95%`** vs Static AdamW+WSD · **`38.77%`** vs InfiGrow+AdamW+WSD · **`5.38%`** vs Static Muon+WSD.
+- **FLOPs saved by `Static Muon + WSD`**: **`56.17%`** vs Static AdamW+Cosine · **`41.21%`** vs Static AdamW+WSD.
+- **Full PACE transition continuity (even smoother than AdamW, all FP32 guards verified)**:
+  - **G1 (`top_k: 2 → 4`, step `240`)**: `5.58484 → 5.58701` (**`Δ = +0.00217`**, `0.00s`)
+  - **G2 (`E: 32 → 64`, hot + `0.01·σ` noise, step `432`)**: `4.91993 → 4.93189` (**`Δ = +0.01195`**, `0.32s`)
+  - **G3 (`6L → 10L` stacking, step `672`)**: `4.51280 → 4.57684` (**`Δ = +0.06404`**, `5.03s`, vs AdamW `+0.09266`)
+- **Key insight**: WSD (`-0.211`), Muon (`-0.358` static / `-0.284` w/ InfiGrow), and InfiGrow (`-0.134` w/ AdamW / `-0.060` w/ Muon) all **stack additively**, nearly halving validation perplexity (**`83.81 → 44.68`**) at identical active FLOPs and lower HBM.
+
+---
+
 ## 5. Reproduction
 
 ```bash
@@ -230,6 +268,38 @@ python3 scripts/train_infigrow_npu.py \
 python3 scripts/analyze_infigrow.py \
   --baseline-cosine-dir /workspace/infix-v1-train/results_100m/runs/md \
   --results-dir /workspace/infix-v1-train/results_infigrow
+
+# 5. Run Muon + WSD and Full PACE (InfiGrow + Muon + WSD) Iso-FLOPs benchmark on md (1.03B)
+python3 scripts/train_infigrow_npu.py \
+  --mode static_wsd --preset md --optimizer muon \
+  --muon-momentum 0.95 --muon-ns-steps 5 --muon-lr-mult 1.0 \
+  --data-dir /workspace/infix-v1-train/data/fineweb-edu-120m \
+  --seq-len 2048 --micro-batch-size 4 --grad-accum-steps 8 \
+  --max-steps 1536 --warmup-steps 77 --decay-ratio 0.10 \
+  --eval-interval 96 --eval-batches 64 --eval-mbs 2 \
+  --router-bias-gamma 0.003 --log-every 32 \
+  --log-jsonl /workspace/infix-v1-train/results_muon/runs/md_static_muon_wsd/metrics.jsonl \
+  --summary-json /workspace/infix-v1-train/results_muon/runs/md_static_muon_wsd/summary.json \
+  --seed 42
+
+python3 scripts/train_infigrow_npu.py \
+  --mode infigrow_wsd --preset md --optimizer muon \
+  --muon-momentum 0.95 --muon-ns-steps 5 --muon-lr-mult 1.0 \
+  --data-dir /workspace/infix-v1-train/data/fineweb-edu-120m \
+  --seq-len 2048 --micro-batch-size 4 --grad-accum-steps 8 \
+  --stage-steps 240 192 240 1152 \
+  --warmup-steps 77 --rewarmup-steps 24 32 96 \
+  --decay-ratio 0.10 --noise-scale 0.01 \
+  --eval-interval 96 --eval-batches 64 --eval-mbs 2 \
+  --router-bias-gamma 0.003 --log-every 32 \
+  --log-jsonl /workspace/infix-v1-train/results_muon/runs/md_infigrow_muon_wsd/metrics.jsonl \
+  --summary-json /workspace/infix-v1-train/results_muon/runs/md_infigrow_muon_wsd/summary.json \
+  --seed 42
+
+python3 scripts/analyze_muon.py \
+  --cosine-dir /workspace/infix-v1-train/results_100m/runs/md \
+  --infigrow-dir /workspace/infix-v1-train/results_infigrow \
+  --results-dir /workspace/infix-v1-train/results_muon
 ```
 
 ## License
