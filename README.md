@@ -12,6 +12,10 @@ Single-NPU (**Ascend 950PR**, 128 GiB HBM, CANN `9.3.0-beta.2`) training, verifi
   - **10L Fixed-token `L(N_act)`**: **`R² = 0.9737`** (`+0.0747` vs `16.78M`)
   - **10L Compute frontier (`L(C_act)`)**: **`R² = 0.9860`**
   - **Leave-Largest-Model-Out extrapolation (`xs10, s10, md → mini 1.90B`)**: actual **`4.35643`** vs Chinchilla pred **`4.33813`** (**`0.42%`** error) and 1D power-law pred **`4.34624`** (**`0.23%`** error).
+- **Single-NPU PACE (`InfiGrow + WSD`) validation (`md` `1.03B`, exact Iso-FLOPs `C_act ≈ 7.945e16`, `results_infigrow/`)**:
+  - **Static `md` + Cosine**: `val_loss = 4.42850` (`ppl = 83.81`)
+  - **Static `md` + WSD**: **`4.21779`** (`ppl = 67.88`, `-0.2107` vs Cosine)
+  - **InfiGrow 4-Stage + WSD** (`6L E=32 k=2 → G1(k=4) → G2(E=64 hot+0.01·σ) → G3(10L stack)`): **`4.08391`** (`ppl = 59.38`, **`-0.3446`** / **`36.85%` FLOPs saving** vs Cosine, **`-0.1339`** / **`9.83%` FLOPs saving** vs Static WSD, `55,967 tok/s`, `37.46 GiB` HBM).
 - Also preserves the initial **`16.78M`-token 6-model baseline** (with `6L` depth controls `xs`, `sm`) under `results/`.
 
 ![InfiX-V1 100.66M-Token Single-NPU Scaling Law Validation](results_100m/figures/infix_v1_scaling_law.png)
@@ -123,6 +127,42 @@ Total wall-clock sweep time: **`124.53 min`** on a single Ascend 950PR (`xs10 �
 
 ---
 
+### 4.3 PACE (`InfiGrow + WSD`) Progressive Growth Validation (`results_infigrow/`)
+
+Implements the three core InfiGrow operators from InfiX-V1 (**PACE**) in [`infix_v1/growth.py`](infix_v1/growth.py) and benchmarks them on a single Ascend 950PR at **exact Iso-FLOPs (`C_act ≈ 7.945e16`)** targeting `md` (`10L`, `H=1024`, `E=64`, `k=4`, `N_act=131.56M`, `N_all=1.03B`) on `data/fineweb-edu-120m`:
+
+1. **Activated-expert expansion (`G1`)**: `top_k: 2 → 4` (zero new parameters, output scale preserved via `norm_topk_prob=True`).
+2. **Hot-expert duplication (`G2`)**: `n_routed_experts: 32 → 64` cloning the highest-usage experts accumulated across Stage 2 with **relative Gaussian noise** (`0.01 * parent_std`, preserving `_init_weights` magnitude `std=0.006`) on `gate`, `gate_proj`, `up_proj`, `down_proj`, and exact copy on `router_bias`.
+3. **Depth stacking (`G3`)**: `6L → 10L` via `[0, 1, 2, 3, 4, 1, 2, 3, 4, 5]` (preserving `1:3` Full:SWA interleave, trailing double Full, trailing `swiglu_limits=16.0` clamps, and FP32 guards on `gate`, `router_bias`, `softmax_offset`).
+
+![InfiX-V1 PACE InfiGrow + WSD Comparison](results_infigrow/figures/infix_v1_infigrow_comparison.png)
+
+#### 3-Way Iso-FLOPs Comparison (`md` `1.03B`, `C_act ≈ 7.945e16`)
+
+| Method | Steps | Tokens | $C_{\text{act}}$ | Val Loss | Val PPL | vs Cosine | vs Static WSD | FLOPs Saving to Match | Train Wall | Peak HBM | Avg tok/s | MoE `max/mean` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Static `md` + Cosine | `1536` | `100.66M` | `7.9457e16` | `4.42850` | `83.81` | — | `+0.2107` | — | `35.3 min` | `37.49 GiB` | `47,581` | `1.21` |
+| Static `md` + WSD | `1536` | `100.66M` | `7.9457e16` | `4.21779` | `67.88` | **`-0.21071`** | — | — | `35.0 min` | `37.49 GiB` | `47,964` | `1.25` |
+| **InfiGrow 4-Stage + WSD** | `1824` | `119.54M` | `7.9427e16` | **`4.08391`** | **`59.38`** | **`-0.34459`** | **`-0.13388`** | **`36.85%`** *(vs Cosine)* / **`9.83%`** *(vs WSD)* | `37.0 min` | `37.46 GiB` | **`55,967`** | `1.38` |
+
+> At the iso-token checkpoint (`step=1536`, `100.66M` tokens, pre-decay, **`81.2%` FLOPs** `6.453e16`), `InfiGrow + WSD` already reaches **`val_loss = 4.27903`** (`ppl = 72.17`), beating decayed Static Cosine (`4.42850`).
+
+#### Growth Transition Continuity (FP32 Guard Verified at Every Step)
+
+| Event | Step | Operation | $N_{\text{act}}$ | Pre Loss | Post Loss | $\Delta$ Loss | Transition Wall |
+|---|---:|---|---|---:|---:|---:|---:|
+| **G1** | `240` | `grow_topk` (`2 → 4`) | `67.42M → 79.22M` | `6.02517` | `6.02991` | **`+0.00474`** | `0.00s` |
+| **G2** | `432` | `grow_experts` (`32 → 64`, hot + `0.01·σ` noise) | `79.22M → 79.38M` | `5.48978` | `5.51822` | **`+0.02844`** | `0.21s` |
+| **G3** | `672` | `grow_depth_stack` (`6L → 10L`, `[0..4, 1..4, 5]`) | `79.38M → 131.56M` | `5.04757` | `5.14023` | **`+0.09266`** | `5.16s` |
+
+#### Key Empirical Insights (`InfiGrow + WSD`)
+
+1. **WSD alone yields `-0.2107` loss (`-15.9 PPL`)** over full-run Cosine decay at identical `100.66M` tokens and FLOPs.
+2. **InfiGrow adds another `-0.1339` loss (`-8.5 PPL`) at equal FLOPs**: early compact stages fly at `67k–73k tok/s` to absorb **`+18.8%` more tokens** within virtually the same active compute budget (`99.96%` of static `C_act`).
+3. **Smooth optimizer migration & MoE stability**: preserving `v` (second moment) while resetting `m = 0` on cloned experts/stacked layers keeps transition spikes minimal (`+0.005` / `+0.028` / `+0.093`), and aux-loss-free routing stays tightly balanced (`1.25–1.55` across G2/G3).
+
+---
+
 ## 5. Reproduction
 
 ```bash
@@ -161,6 +201,35 @@ python3 scripts/run_scaling_law.py \
   --router-bias-gamma 0.003 --warmup-ratio 0.05
 
 python3 scripts/analyze_scaling_law.py --results-dir /workspace/infix-v1-train/results
+
+# 4. Run PACE (InfiGrow + WSD) vs Static WSD Iso-FLOPs benchmark on md (1.03B)
+python3 scripts/train_infigrow_npu.py \
+  --mode static_wsd --preset md \
+  --data-dir /workspace/infix-v1-train/data/fineweb-edu-120m \
+  --seq-len 2048 --micro-batch-size 4 --grad-accum-steps 8 \
+  --max-steps 1536 --warmup-steps 77 --decay-ratio 0.10 \
+  --eval-interval 96 --eval-batches 64 --eval-mbs 2 \
+  --router-bias-gamma 0.003 --log-every 32 \
+  --log-jsonl /workspace/infix-v1-train/results_infigrow/runs/md_static_wsd/metrics.jsonl \
+  --summary-json /workspace/infix-v1-train/results_infigrow/runs/md_static_wsd/summary.json \
+  --seed 42
+
+python3 scripts/train_infigrow_npu.py \
+  --mode infigrow_wsd --preset md \
+  --data-dir /workspace/infix-v1-train/data/fineweb-edu-120m \
+  --seq-len 2048 --micro-batch-size 4 --grad-accum-steps 8 \
+  --stage-steps 240 192 240 1152 \
+  --warmup-steps 77 --rewarmup-steps 24 32 96 \
+  --decay-ratio 0.10 --noise-scale 0.01 \
+  --eval-interval 96 --eval-batches 64 --eval-mbs 2 \
+  --router-bias-gamma 0.003 --log-every 32 \
+  --log-jsonl /workspace/infix-v1-train/results_infigrow/runs/md_infigrow_wsd/metrics.jsonl \
+  --summary-json /workspace/infix-v1-train/results_infigrow/runs/md_infigrow_wsd/summary.json \
+  --seed 42
+
+python3 scripts/analyze_infigrow.py \
+  --baseline-cosine-dir /workspace/infix-v1-train/results_100m/runs/md \
+  --results-dir /workspace/infix-v1-train/results_infigrow
 ```
 
 ## License
