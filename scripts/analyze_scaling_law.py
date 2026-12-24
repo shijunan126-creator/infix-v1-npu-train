@@ -220,7 +220,8 @@ def main() -> None:
     N_pw_10l = np.array([r["N_act_non_embed"] for r in pw_10l])
     D_pw_10l = np.array([r["tokens_seen"] for r in pw_10l])
 
-    bins = np.logspace(np.log10(C_10l.min()), np.log10(C_10l.max()), 9)
+    n_bins = min(12, max(8, len(pw_10l) // 5))
+    bins = np.logspace(np.log10(C_10l.min()), np.log10(C_10l.max()), n_bins + 1)
     front_C, front_L = [], []
     for i in range(len(bins) - 1):
         mask = (C_10l >= bins[i]) & (C_10l <= bins[i + 1] if i == len(bins) - 2 else C_10l < bins[i + 1])
@@ -287,7 +288,7 @@ def main() -> None:
         "final_points_10l": final_10l,
         "depth_topology_comparison": depth_comparison,
         "monotonic_10l_val_loss": bool(all(L_10l[i] > L_10l[i + 1] for i in range(len(L_10l) - 1))),
-        "monotonic_6l_val_loss": bool(all(L_6l[i] > L_6l[i + 1] for i in range(len(L_6l) - 1))),
+        "monotonic_6l_val_loss": bool(all(L_6l[i] > L_6l[i + 1] for i in range(len(L_6l) - 1))) if len(L_6l) >= 2 else None,
         "fit_10l_fixed_token_N_act": _clean(fit_10l_N_act),
         "fit_10l_fixed_token_N_tot": _clean(fit_10l_N_tot),
         "fit_10l_compute_frontier_C_act": {
@@ -326,9 +327,14 @@ def main() -> None:
         "grid.alpha": 0.25,
         "grid.linestyle": "--",
     })
+    tok_vals = [float(r["D"]) for r in final_10l]
+    tok_m = tok_vals[0] / 1e6
+    same_tok = all(abs(v - tok_vals[0]) < 1.0 for v in tok_vals)
+    tok_label = f"{tok_m:.2f}M tok/model" if same_tok else f"{min(tok_vals)/1e6:.2f}-{max(tok_vals)/1e6:.2f}M tok/model"
+    tok_axis_label = f"{tok_m:.2f}M tokens" if same_tok else f"{min(tok_vals)/1e6:.2f}-{max(tok_vals)/1e6:.2f}M tokens"
     fig, axes = plt.subplots(2, 2, figsize=(14.0, 10.0), dpi=160)
     fig.suptitle(
-        "InfiX-V1 Single-NPU Scaling Law Validation (FineWeb-Edu, 16.78M tok/model, Ascend 950PR)",
+        f"InfiX-V1 Single-NPU Scaling Law Validation (FineWeb-Edu, {tok_label}, Ascend 950PR)",
         fontsize=13.8,
         fontweight="bold",
         y=0.985,
@@ -360,12 +366,12 @@ def main() -> None:
     ax.set_xscale("log")
     ax.set_xlabel(r"Active Compute FLOPs ($C = 6 N_{\mathrm{act}} D$)")
     ax.set_ylabel("Held-out FineWeb-Edu Val Loss")
-    ax.set_title("A. Compute Scaling Curves (10L Ladder + 6L Controls)")
+    ax.set_title("A. Compute Scaling Curves (10L Ladder + 6L Controls)" if present_6l else "A. Compute Scaling Curves (10L Iso-Topology)")
     ax.legend(fontsize=7.6, frameon=True, loc="upper right")
 
     # Panel B: Final Val Loss vs Active Non-Embed Params
     ax = axes[0, 1]
-    offsets_10l = {"xs10": (-14, -28), "s10": (0, 12), "md": (0, -26), "mini": (-26, 12)}
+    offsets_10l = {"xs10": (-14, -28), "s10": (0, 12), "md": (0, -26), "mini": (0, 14)}
     for r in final_10l:
         p = r["preset"]
         ax.scatter(r["N_act"] / 1e6, r["val_loss"], s=100, color=COLORS[p], zorder=5, edgecolor="black", linewidth=0.9)
@@ -412,7 +418,7 @@ def main() -> None:
     )
     ax.set_xscale("log")
     ax.set_xlabel(r"Active Non-Embedding Parameters $N_{\mathrm{act}}$ (Millions)")
-    ax.set_ylabel("Final Held-out Val Loss (16.78M tokens)")
+    ax.set_ylabel(f"Final Held-out Val Loss ({tok_axis_label})")
     ax.set_title("B. Fixed-Token Parameter Scaling (10L Iso-Topology)")
     ax.legend(fontsize=7.6, frameon=True, loc="upper right")
 
@@ -429,13 +435,16 @@ def main() -> None:
     lo = min(float(L_pw_10l.min()), float(pred_mini_curve.min())) - 0.12
     hi = max(float(L_pw_10l.max()), float(pred_mini_curve.max())) + 0.12
     ax.plot([lo, hi], [lo, hi], "k--", linewidth=1.3, label="Ideal y = x")
-    ax.text(
-        0.04, 0.94,
+    panel_c_text = (
         rf"10L all-4: $\alpha={fit_chin_10l['alpha']:.3f},\ \beta={fit_chin_10l['beta']:.3f},\ E={fit_chin_10l['E']:.2f}$"
         "\n"
         rf"$R^2={fit_chin_10l['r2']:.4f},\ \mathrm{{RMSE}}={fit_chin_10l['rmse']:.4f}$"
-        "\n"
-        rf"All-6 $R^2={fit_chin_all6['r2']:.4f}$",
+    )
+    if present_6l:
+        panel_c_text += "\n" + rf"All-6 $R^2={fit_chin_all6['r2']:.4f}$"
+    ax.text(
+        0.04, 0.94,
+        panel_c_text,
         transform=ax.transAxes,
         va="top",
         fontsize=8.1,
