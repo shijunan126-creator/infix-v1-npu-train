@@ -22,6 +22,10 @@ Single-NPU (**Ascend 950PR**, 128 GiB HBM, CANN `9.3.0-beta.2`) training, verifi
   - `InfiGrow + AdamW + WSD`: `4.08391` (`ppl = 59.38`, `-0.3446`, `36.85%` FLOPs saving)
   - `Static Muon + WSD`: **`3.85950`** (`ppl = 47.44`, **`-0.5690`**, **`56.17%` FLOPs saving** vs Cosine, **`-2.87 GiB` HBM**)
   - **Full PACE (`InfiGrow + Muon + WSD`)**: **`3.79962`** (**`ppl = 44.68`**, **`-0.6289` / `-46.7%` PPL**, **`69.30%` FLOPs saving** vs Cosine, **`52.95%`** vs Static AdamW+WSD, **`34.60 GiB` HBM**).
+- **Complete PACE (`InfiCoScale + Dynamic BS Ramp-up`) 3-domain Iso-FLOPs ablation (`md` `1.03B`, `C_act = 7.9427e16`, `119.54M` tokens across `FineWeb-Edu`, `Wikipedia-EN`, `FineMath-4+`, `results_pace_full/`)**:
+  - `Static Mix (fixed ga=8)`: `comp = 3.55145` (`ppl = 34.86`, `web=3.9245 / know=3.7045 / math=3.0254`)
+  - `InfiCoScale (fixed ga=8)`: `comp = 3.56168` (`ppl = 35.22`, `web=3.9557 / know=3.7279 / math=3.0015`, **`math -0.0239`**)
+  - **Complete PACE (`InfiCoScale + BS-Ramp`, `ga: 2→4→4→8→16`)**: **`comp = 3.50772`** (**`ppl = 33.37`**, **`-0.0437` vs Static Mix** / **`-0.0540` vs InfiCoScale-only**), winning on **all 3 domains simultaneously** (`web=3.9091 / know=3.6801 / math=2.9340`, **`math -0.0914`**) at identical `C_act`, identical per-domain token counts, `34.60 GiB` HBM, and `39.47 min` wall-clock.
 - Also preserves the initial **`16.78M`-token 6-model baseline** (with `6L` depth controls `xs`, `sm`) under `results/`.
 
 ![InfiX-V1 100.66M-Token Single-NPU Scaling Law Validation](results_100m/figures/infix_v1_scaling_law.png)
@@ -201,6 +205,37 @@ Implements **hybrid Muon (quintic Newton-Schulz 5-step)** + AdamW in [`infix_v1/
 
 ---
 
+### 4.5 Complete PACE: `InfiCoScale` & Dynamic Batch Size Ramp-up (`results_pace_full/`)
+
+Extends Full PACE (`InfiGrow + Muon + WSD`) on a single Ascend 950PR with the two remaining training-schedule components from InfiX-V1 — implemented in [`infix_v1/curriculum.py`](infix_v1/curriculum.py) and [`scripts/train_pace_full_npu.py`](scripts/train_pace_full_npu.py) — using three strictly disjoint **real** corpora tokenized with the InfiX-V1 tokenizer (`uint32`, `vocab=129,280`):
+- **Web**: `HuggingFaceFW/fineweb-edu` (`data/fineweb-edu-120m`, `120M` train / `2.10M` val)
+- **Knowledge**: `wikimedia/wikipedia` `20231101.en` (`data/wikipedia-en-40m`, `40M` train / `2.10M` val)
+- **Math**: `HuggingFaceTB/finemath` `finemath-4plus` (`data/finemath-4plus-35m`, `35M` train / `2.10M` val)
+
+All three runs consume the **exact same total tokens (`119,537,664`), exact same per-domain token budget (`web 65,431,552 / 54.74%`, `knowledge 29,884,416 / 25.00%`, `math 24,221,696 / 20.26%`), and exact same active compute (`C_act = 7.9427e16`)** via `MultiDomainDeficitSampler` (strict 1-epoch per domain):
+1. **`Static Mix (fixed ga=8)`**: constant `(0.5474, 0.2500, 0.2026)` mixture across all 5 segments (`1824` steps, `65,536 tok/step`).
+2. **`InfiCoScale (fixed ga=8)`**: 5-phase progressive curriculum (`phase1_web (0.85/0.10/0.05)` → `phase2_width_k (0.65/0.25/0.10)` → `phase3_width_e (0.45/0.40/0.15)` → `phase4a_depth (0.50/0.25/0.25)` → `phase4b_anneal (0.45/0.25/0.30)`), fixed `ga=8` (`1824` steps).
+3. **`InfiCoScale + BS-Ramp (ga 2→16)`**: same 5-phase `InfiCoScale` curriculum paired with **dynamic batch size ramp-up** (`ga: 2 → 4 → 4 → 8 → 16`, i.e., `16K → 32K → 64K → 128K tok/step`, `2688` steps) with $\sqrt{\text{ga}/8}$ LR scaling and `router_bias` $\gamma: 0.0015 \to 0.004$.
+
+![InfiX-V1 Complete PACE: InfiCoScale + Dynamic Batch Size Ramp-up](results_pace_full/figures/infix_v1_pace_inficoscale_bsramp.png)
+
+#### 3-Way Iso-FLOPs / Iso-Domain-Tokens Comparison (`md` `1.03B`, `C_act = 7.9427e16`)
+
+| Method | Steps | Tokens | $C_{\text{act}}$ | Web Loss | Knowledge Loss | Math Loss | **Composite Loss** | Composite PPL | vs Static Mix | Train Wall | Avg tok/s | Peak HBM | MoE `max/mean` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Static Mix (fixed `ga=8`) | `1824` | `119.54M` | `7.9427e16` | `3.9245` | `3.7045` | `3.0254` | `3.55145` | `34.86` | — | `38.93 min` | `53,336` | `34.60 GiB` | `1.51` |
+| InfiCoScale (fixed `ga=8`) | `1824` | `119.54M` | `7.9427e16` | `3.9557` | `3.7279` | `3.0015` | `3.56168` | `35.22` | `+0.01023` | `38.92 min` | `53,353` | `34.60 GiB` | `1.83` |
+| **InfiCoScale + BS-Ramp (`ga 2→16`)** | `2688` | `119.54M` | `7.9427e16` | **`3.9091`** | **`3.6801`** | **`2.9340`** | **`3.50772`** | **`33.37`** | **`-0.04373`** | `39.47 min` | **`55,469`** | `34.60 GiB` | `1.60` |
+
+#### Growth Transition Continuity & Key Insights (`results_pace_full/`)
+
+- **FP32 guards verified at all 9 growth transitions** across all 3 runs (`G1`: `+0.00209 / +0.00211 / +0.00831`; `G2`: `+0.01497 / +0.01091 / +0.01917`; `G3`: `+0.06791 / +0.06326 / +0.05731`).
+- **`InfiCoScale` alone trades off domains at fixed batch size**: front-loading web and annealing math lowers **Math loss by `-0.0239`** (`3.0254 → 3.0015`), but slightly degrades Web (`+0.0312`) and Knowledge (`+0.0234`) under fixed `ga=8`, resulting in `comp +0.0102`.
+- **Pairing `InfiCoScale` with `Dynamic BS Ramp-up` unlocks gains on all 3 domains simultaneously**: beats `Static Mix` on **Web (`-0.0154`)**, **Knowledge (`-0.0244`)**, **Math (`-0.0914`)**, and **Composite (`-0.04373`, `-4.3%` PPL)**, and beats `InfiCoScale`-only by **`-0.05396` (`-5.3%` PPL)**.
+- **Faster early optimization & higher throughput**: small initial batches (`16K tok/step`) accelerate early MoE load balancing (Panel D) and reduce `G1` loss by `-0.3105` vs `Static Mix` (`5.3348` vs `5.6453` at `15.73M` tokens), while ramping to `ga=16` (`128K tok/step`) drives steady throughput up to **`55,469 tok/s` average** (`+4.0%` vs fixed `ga=8`, wall time only `+0.54 min` for `+47%` more optimizer steps) at identical `34.60 GiB` HBM.
+
+---
+
 ## 5. Reproduction
 
 ```bash
@@ -300,6 +335,26 @@ python3 scripts/analyze_muon.py \
   --cosine-dir /workspace/infix-v1-train/results_100m/runs/md \
   --infigrow-dir /workspace/infix-v1-train/results_infigrow \
   --results-dir /workspace/infix-v1-train/results_muon
+
+# 6. Prepare multi-domain datasets & run Complete PACE (InfiCoScale + Dynamic BS Ramp-up) 3-way ablation
+python3 scripts/prepare_multidomain.py \
+  --domain wikipedia --train-tokens 40000000 --val-tokens 2097152 \
+  --out-dir /workspace/infix-v1-train/data/wikipedia-en-40m
+
+python3 scripts/prepare_multidomain.py \
+  --domain finemath --train-tokens 35000000 --val-tokens 2097152 \
+  --out-dir /workspace/infix-v1-train/data/finemath-4plus-35m
+
+for SCHED in static_mix inficoscale inficoscale_bsramp; do
+  python3 scripts/train_pace_full_npu.py \
+    --schedule "$SCHED" --preset md \
+    --eval-every-tokens 6291456 --eval-batches 64 --eval-mbs 2 \
+    --log-every-tokens 2097152 --noise-scale 0.01 --seed 42 \
+    --log-jsonl "/workspace/infix-v1-train/results_pace_full/runs/md_pace_${SCHED}/metrics.jsonl" \
+    --summary-json "/workspace/infix-v1-train/results_pace_full/runs/md_pace_${SCHED}/summary.json"
+done
+
+python3 scripts/analyze_pace_full.py --results-dir /workspace/infix-v1-train/results_pace_full
 ```
 
 ## License
