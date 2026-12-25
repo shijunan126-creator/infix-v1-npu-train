@@ -26,6 +26,11 @@ Single-NPU (**Ascend 950PR**, 128 GiB HBM, CANN `9.3.0-beta.2`) training, verifi
   - `Static Mix (fixed ga=8)`: `comp = 3.55145` (`ppl = 34.86`, `web=3.9245 / know=3.7045 / math=3.0254`)
   - `InfiCoScale (fixed ga=8)`: `comp = 3.56168` (`ppl = 35.22`, `web=3.9557 / know=3.7279 / math=3.0015`, **`math -0.0239`**)
   - **Complete PACE (`InfiCoScale + BS-Ramp`, `ga: 2→4→4→8→16`)**: **`comp = 3.50772`** (**`ppl = 33.37`**, **`-0.0437` vs Static Mix** / **`-0.0540` vs InfiCoScale-only**), winning on **all 3 domains simultaneously** (`web=3.9091 / know=3.6801 / math=2.9340`, **`math -0.0914`**) at identical `C_act`, identical per-domain token counts, `34.60 GiB` HBM, and `39.47 min` wall-clock.
+- **Ascend 950PR single-NPU training speed optimization suite (`infix_v1/fast_npu.py`, `infix_v1/triton_kernels.py`, `results_speed/`)**:
+  - **`md` (`1.03B`)**: **`47,808 → 108,067 tok/s` (`2.26×` peak)** (`94,860 tok/s` / **`1.98×`** pure BF16; `96,739 tok/s` / **`2.02×`** DeepSeek-V3 MXFP8-hidden policy; `105,234 tok/s` / **`2.20×`** MXFP8-full at `131K tok/step`, `108,067 tok/s` at `262K tok/step`).
+  - **`mini` (`1.90B`)**: **`33,886 → 81,650 tok/s` (`2.41×`)** (`61,483 tok/s` pure BF16; `70,620 tok/s` MXFP8 `mbs=8`; `81,650 tok/s` MXFP8 `mbs=16, ga=8`).
+  - **Real 100-step (`13.1M`-token) FineWeb-Edu convergence parity**: `baseline_bf16` **`6.67422`** vs `opt_bf16` **`6.67627` (`+0.00205`, `1.83×`)** vs `opt_mxfp8_hidden` **`6.67871` (`+0.00449`, `1.90×`)** vs `opt_mxfp8_full` **`6.68994` (`+0.01572`, `2.07×`)**.
+  - **Updated `md` (`1.03B`) ETA on 1× Ascend 950PR**: Chinchilla `15.4B` drops **`89.5h → 39.6h` (`1.6 days`)**; `100B` practical limit drops **`24.2d → 10.7d`** (`35.7h` on 8× 950PR).
 - Also preserves the initial **`16.78M`-token 6-model baseline** (with `6L` depth controls `xs`, `sm`) under `results/`.
 
 ![InfiX-V1 100.66M-Token Single-NPU Scaling Law Validation](results_100m/figures/infix_v1_scaling_law.png)
@@ -236,6 +241,59 @@ All three runs consume the **exact same total tokens (`119,537,664`), exact same
 
 ---
 
+### 4.6 Ascend 950PR Single-NPU Training Speed Optimization (`results_speed/`)
+
+DeepSeek-V3 / MindSpeed-inspired training optimizations tailored for **Ascend 950PR (`126 GiB HBM`, `28` Cube / `56` Vector cores, `128 MB` L2, `754 GiB` Host RAM, CANN `9.3.0-beta.2`, `triton 3.6.0`)** — implemented cleanly as opt-in modules in [`infix_v1/fast_npu.py`](infix_v1/fast_npu.py) and [`infix_v1/triton_kernels.py`](infix_v1/triton_kernels.py) without modifying `modeling_infix_v1.py`:
+
+1. **Pre-`lm_head` slicing / pre-shifted labels**: slices `hidden_states[:, :-1, :]` (`67 MB`) instead of `logits[:, :-1, :]` (`8.4 GB`) — eliminates **`252 ms/step` + `~20 GiB` HBM**.
+2. **Fused Ascend C kernels**: `npu_rms_norm` (`8.30×` fwd / `6.37×` f+b, `cos=1.0`), cached BSND `npu_rotary_mul` (`3.45×` fwd, `cos=0.999999`), `npu_cross_entropy_loss` (`1.89×` faster, `2.02×` less HBM, `dh=dw=1.0`), fused `qkv_proj` / dense & shared `gate_up_proj` + `npu_swiglu`, fused MoE `gate_up` GroupedMatmul (`group_list_type=1`, `1.37×`).
+3. **`BSND` Sink FlashAttention (`sparse_mode=3` Full / `4` SWA)**: eliminates all Q/K/V/O transposes (`1.73×` fwd SWA) and keeps `lse`/`sigmoid`/`sink`-grad in FP32 while applying elementwise `alpha` scaling in BF16 (`4.131 → 1.105 ms`, **`3.74×`**, `y/dy/gs cos ≥ 0.999996`).
+4. **Custom Triton-Ascend 3.6.0 kernel**: `TritonClampedSwiGLU` (`limit=16.0`, `cos_y=0.999996, cos_dx=1.0`, `0.491 → 0.286 ms`, **`1.71×`**).
+5. **Fast vectorized Hybrid Muon (`FastBF16MasterMuon`)**: pre-stacked contiguous 3D slabs for same-shape 2D layers (up to **`7.38×`** faster NS5 on `[18, 384, 1024]`), zero-copy `[2E, I, H]` view restoring exact unfused MoE Muon math (`4×` fewer NS5 FLOPs), `baddbmm/addmm` 5-step NS (**`1.98×`**, `cos=0.999686`), BF16 momentum buffer, and `_foreach_` clip/AdamW.
+6. **DeepSeek-V3 Dual-Axis `MXFP8` (`float8_e4m3fn` + `float8_e8m0fnu`, `block_size=32`)**: hardware `npu_dynamic_mx_quant_with_dual_axis` + `npu_quant_matmul` (`2.00×` GEMM-only, `1.62×` w/ quant, `cos=0.99914`) with per-step weight quant cache across gradient accumulation microbatches.
+7. **Pre-pinned Host RAM Ring Prefetcher (`PinnedRAMPrefetcher`)**: preloads `train.bin` into Host RAM (`754 GiB`) and streams via a pre-pinned ring buffer on an async H2D stream (`<1%` real-data overhead).
+
+![InfiX-V1 Ascend 950PR Training Speed Optimization](results_speed/figures/infix_v1_speed_optimization.png)
+
+#### Ablation Ladder & Real 100-Step FineWeb-Edu Convergence Parity
+
+| Config | Model | `mbs / ga` | Throughput (Peak) | vs Baseline | Peak HBM | 100-Step Real `val_loss` (`Δ`) |
+|---|---|---:|---:|---:|---:|---:|
+| `S0_base` | `md` (`1.03B`) | `4 / 16` | `47,808 tok/s` | `1.00×` | `34.62 GiB` | `6.67422` (`—`, `47.7k/s`) |
+| `S1_env_zsync` | `md` (`1.03B`) | `4 / 16` | `47,963 tok/s` | `1.00×` | `34.57 GiB` | — |
+| `S2_fused_mbs8` | `md` (`1.03B`) | `8 / 8` | `68,637 tok/s` | `1.44×` | `39.45 GiB` | — |
+| `S2b_bf16_m16_bb` | `md` (`1.03B`) | `16 / 4` | `84,192 tok/s` | `1.76×` | `46.80 GiB` | — |
+| `S2c_final_bf16` | `md` (`1.03B`) | `16 / 8` | **`94,860 tok/s`** | **`1.98×`** | `46.80 GiB` | **`6.67627` (`+0.00205`, `87.5k/s`)** |
+| `S3e_final_mxlin` *(BF16 `lm_head`)* | `md` (`1.03B`) | `16 / 4` | **`96,739 tok/s`** | **`2.02×`** | `47.05 GiB` | **`6.67871` (`+0.00449`, `90.6k/s`)** |
+| `S3f_final_mxlm` *(Full MXFP8)* | `md` (`1.03B`) | `16 / 4` | **`105,234 tok/s`** | **`2.20×`** | `47.83 GiB` | **`6.68994` (`+0.01572`, `98.8k/s`)** |
+| `S3g_mxlm_ga8` *(`262K tok/step`)* | `md` (`1.03B`) | `16 / 8` | **`108,067 tok/s`** | **`2.26×`** | `47.67 GiB` | — |
+| `S3j_ram_ga8` *(Pinned RAM)* | `md` (`1.03B`) | `16 / 8` | **`107,550 tok/s`** | **`2.25×`** | `47.83 GiB` | — |
+| `MINI_S0_orig` | `mini` (`1.90B`) | `4 / 8` | `33,886 tok/s` | `1.00×` | `46.82 GiB` | — |
+| `MINI_S2c_bf16` | `mini` (`1.90B`) | `8 / 4` | **`61,483 tok/s`** | **`1.81×`** | `40.55 GiB` | — |
+| `MINI_S3f_mxlm_ga8` | `mini` (`1.90B`) | `16 / 8` | **`81,650 tok/s`** | **`2.41×`** | `62.01 GiB` | — |
+
+#### Rejected / Negative Results (Verified Empirically on Ascend 950PR)
+
+- `npu_moe_gating_top_k`: forward matches (`1.0`), **backward `cos_grad = -0.015875`** (bug in CANN `9.3.0-beta.2` autograd).
+- `npu_fusion_attention(..., sink=s)`: silently ignored across all sparse modes (`0, 2, 3`).
+- `HiFloat8` (`torch_npu.hifloat8`): `cos=0.9893`, `1.79×` — strictly dominated by `MXFP8` (`cos=0.99914`, `2.00×`).
+- `FRACTAL_NZ` GroupedMatmul: `0.98×` vs ND on Ascend 950PR.
+- `torch.compile(backend="npugraph_ex")` on MLP: `0.59×`; `NPUGraph` on Muon NS5: `0.95×` (`TASK_QUEUE_ENABLE=1/2` already hides host dispatch).
+- `triton_sink_scale` / `triton_partial_rope`: slower than PyTorch/torch_npu due to scalar row loops / non-contiguous gathers on Ascend UB.
+- Dual-stream Shared+Routed MoE overlap: `+0.3%` only (`104.9k → 105.2k tok/s`).
+- `MXFP8 MoE` / `npu_swiglu_mx_quant` + MXFP8 `down_proj` f+b: `2.30 vs 2.11 ms` (re-quant & `dW` overhead).
+
+#### Updated Time-to-Target Projections (`md` `1.03B`, `108.1k tok/s`)
+
+| Milestone | Tokens | Baseline (`47.8k/s`) | **Optimized (`108.1k/s`)** | 8× Ascend 950PR (`7.2×`) |
+|---|---:|---:|---:|---:|
+| `20× N_act` | `2.6B` | `15.1 h` | **`6.7 h` (`0.3 d`)** | `0.9 h` |
+| Chinchilla (`20× N_tot`) | `15.4B` | `89.5 h` | **`39.6 h` (`1.6 d`)** | `5.5 h` |
+| Chinchilla (`20× N_all`) | `20.7B` | `120.3 h` | **`53.2 h` (`2.2 d`)** | `7.4 h` |
+| Practical Limit (`~130× N_tot`) | `100B` | `581.0 h` (`24.2 d`) | **`257.0 h` (`10.7 d`)** | `35.7 h` |
+
+---
+
 ## 5. Reproduction
 
 ```bash
@@ -355,6 +413,15 @@ for SCHED in static_mix inficoscale inficoscale_bsramp; do
 done
 
 python3 scripts/analyze_pace_full.py --results-dir /workspace/infix-v1-train/results_pace_full
+
+# 7. Profile, benchmark, and validate Ascend 950PR speed optimizations (2.26x md / 2.41x mini)
+export TASK_QUEUE_ENABLE=2 COMBINED_ENABLE=1 CPU_AFFINITY_CONF=1 PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+python3 scripts/profile_npu.py --preset md --seq-len 2048 --mbs 4 --ga 16 --out-json results_speed/baseline_profile.json
+python3 scripts/bench_speed_npu.py --preset md --seq-len 2048 --mbs 16 --ga 8 \
+  --zero-sync --fast-npu --fast-opt --triton-cswiglu --preshift --muon-bf16-buf \
+  --mxfp8-linear --mxfp8-lm-head --ram-prefetch --label S3g_ram_ga8
+python3 scripts/validate_speed_parity.py --preset md --steps 100 --eval-every 25 --opt-mbs 16
+python3 scripts/analyze_speed.py --results-dir /workspace/infix-v1-train/results_speed
 ```
 
 ## License
