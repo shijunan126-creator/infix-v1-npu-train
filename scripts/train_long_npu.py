@@ -523,10 +523,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--total-steps", type=int, default=58880)
     p.add_argument("--warmup-steps", type=int, default=1000)
     p.add_argument("--cooldown-start-step", type=int, default=52992)
-    p.add_argument("--lr-max", type=float, default=5.0e-4)
-    p.add_argument("--lr-min", type=float, default=2.5e-5)
+    p.add_argument("--lr-max", type=float, default=3.7e-4)
+    p.add_argument("--lr-min", type=float, default=2.0e-5)
     p.add_argument("--weight-decay", type=float, default=0.1)
     p.add_argument("--router-bias-gamma", type=float, default=0.001)
+    p.add_argument("--z-loss-weight", type=float, default=1e-4)
+    p.add_argument("--mxfp8-lm-head", action="store_true")
     p.add_argument("--max-grad-norm", type=float, default=1.0)
     p.add_argument("--eval-interval", type=int, default=960)
     p.add_argument("--eval-batches", type=int, default=64)
@@ -587,8 +589,9 @@ def main() -> None:
         use_triton_cswiglu=True,
         preshift_labels=True,
         use_mxfp8_linear=True,
-        use_mxfp8_lm_head=True,
+        use_mxfp8_lm_head=bool(args.mxfp8_lm_head),
         use_mxfp8_moe=False,
+        z_loss_weight=float(args.z_loss_weight),
     )
     patch_infix_fast_npu(model, fast_cfg)
     opt = FastBF16MasterMuon(
@@ -728,7 +731,12 @@ def main() -> None:
                     "tokens_by_domain": dict(sampler.committed_state["tokens_consumed"]),
                     "best_val_loss": float(best_val_loss),
                     "wall_train_s": float(wall_train_s),
-                    "precision_mode": "mxfp8_full" if fast_cfg.use_mxfp8_linear else "bf16",
+                    "z_loss_weight": float(args.z_loss_weight),
+                    "precision_mode": (
+                        "mxfp8_full"
+                        if (fast_cfg.use_mxfp8_linear and fast_cfg.use_mxfp8_lm_head)
+                        else ("mxfp8_hid" if fast_cfg.use_mxfp8_linear else "bf16")
+                    ),
                 },
             )
             print(f"[HF EXPORT] {out_hf} ({time.perf_counter() - t0:.1f}s)", flush=True)
@@ -758,11 +766,12 @@ def main() -> None:
             )
             if prev_mxfp8 is None or use_mxfp8 != prev_mxfp8:
                 fast_cfg.use_mxfp8_linear = use_mxfp8
-                fast_cfg.use_mxfp8_lm_head = use_mxfp8
+                fast_cfg.use_mxfp8_lm_head = use_mxfp8 and bool(args.mxfp8_lm_head)
                 GLOBAL_MX_CACHE.clear()
                 if prev_mxfp8 is not None:
-                    mode_from = "MXFP8-Full" if prev_mxfp8 else "Pure BF16"
-                    mode_to = "MXFP8-Full" if use_mxfp8 else "Pure BF16"
+                    on_label = "MXFP8-Full" if args.mxfp8_lm_head else "MXFP8-Hidden"
+                    mode_from = on_label if prev_mxfp8 else "Pure BF16"
+                    mode_to = on_label if use_mxfp8 else "Pure BF16"
                     print(f"[PRECISION_SWITCH] step={step} {mode_from} -> {mode_to} (gamma={gamma})", flush=True)
                 prev_mxfp8 = use_mxfp8
 
@@ -771,14 +780,19 @@ def main() -> None:
             GLOBAL_MX_CACHE.clear()
 
             need_sync_log = (step % args.sync_every == 0) or (step % args.log_every == 0) or (step == start_step + 1) or (step == args.total_steps)
-            loss_acc = torch.zeros((), dtype=torch.float32, device=device)
+            ce_acc = torch.zeros((), dtype=torch.float32, device=device)
+            zloss_acc = torch.zeros((), dtype=torch.float32, device=device)
             step_counts = [torch.zeros(m.num_experts, dtype=torch.float32, device=device) for m in moe_layers]
 
             for _ in range(args.ga):
                 x, y = sampler.next_batch()
                 out = model(input_ids=x, labels=y, use_cache=False)
                 loss = out.loss / args.ga
-                loss_acc.add_(loss.detach().float())
+                ce_mb = getattr(model, "_last_ce_loss", None)
+                ce_acc.add_((ce_mb if ce_mb is not None else out.loss.detach().float()) / args.ga)
+                zl_mb = getattr(model, "_last_z_loss", None)
+                if zl_mb is not None:
+                    zloss_acc.add_(zl_mb / args.ga)
                 loss.backward()
                 for i, m in enumerate(moe_layers):
                     if m.last_expert_counts is not None:
@@ -797,10 +811,14 @@ def main() -> None:
             if need_sync_log:
                 torch.npu.synchronize(device)
                 now_t = time.perf_counter()
-                last_loss_val = float(loss_acc.item())
+                last_loss_val = float(ce_acc.item())
+                last_zloss_val = float(zloss_acc.item())
+                lse_rms = math.sqrt(max(0.0, last_zloss_val / args.z_loss_weight)) if args.z_loss_weight > 0.0 else 0.0
                 last_gnorm_val = float(gnorm_t.item())
-                if not math.isfinite(last_loss_val) or not math.isfinite(last_gnorm_val):
-                    raise RuntimeError(f"Non-finite value at step {step}: loss={last_loss_val}, gnorm={last_gnorm_val}")
+                if not math.isfinite(last_loss_val) or not math.isfinite(last_zloss_val) or not math.isfinite(last_gnorm_val):
+                    raise RuntimeError(
+                        f"Non-finite value at step {step}: loss={last_loss_val}, z_loss={last_zloss_val}, gnorm={last_gnorm_val}"
+                    )
 
                 if step % args.log_every == 0 or step == start_step + 1 or step == args.total_steps:
                     dt_win = now_t - win_start_t
@@ -814,9 +832,15 @@ def main() -> None:
                     peak_hbm = torch.npu.max_memory_allocated(device) / (1024**3)
                     mr = sum(float((c.max() / c.mean().clamp_min(1e-6)).item()) for c in step_counts) / len(step_counts)
                     sink_abs = sum(float(a.softmax_offset.abs().mean().item()) for a in attn_layers if a.softmax_offset is not None) / len(attn_layers)
+                    lm_std = float(model.lm_head.weight.detach().float().std().item())
+                    nm_mean = float(model.model.norm.weight.detach().float().mean().item())
                     rem_tok = max(0, (args.total_steps - step) * tok_per_step)
                     eta_h = rem_tok / max(tps, 1.0) / 3600.0
-                    pmode = "mxfp8_full" if use_mxfp8 else "bf16"
+                    pmode = (
+                        "mxfp8_full"
+                        if (use_mxfp8 and args.mxfp8_lm_head)
+                        else ("mxfp8_hid" if use_mxfp8 else "bf16")
+                    )
 
                     rec = {
                         "type": "train",
@@ -827,12 +851,16 @@ def main() -> None:
                         "precision_mode": pmode,
                         "gamma": float(gamma),
                         "train_loss": float(last_loss_val),
+                        "z_loss": float(last_zloss_val),
+                        "lse_rms": float(lse_rms),
                         "grad_norm": float(last_gnorm_val),
                         "step_ms": float(step_ms),
                         "tok_per_s": float(tps),
                         "peak_hbm_gb": float(peak_hbm),
                         "moe_max_mean": float(mr),
                         "sink_abs_mean": float(sink_abs),
+                        "lm_head_std": float(lm_std),
+                        "final_norm_mean": float(nm_mean),
                         "wall_train_s": float(wall_train_s),
                         "eta_hours": float(eta_h),
                     }
@@ -840,9 +868,9 @@ def main() -> None:
                     sampler.write_committed_cursors()
                     print(
                         f"step={step:05d}/{args.total_steps} tok={tokens_seen/1e9:6.3f}B [{pmode:10s}] | "
-                        f"loss={last_loss_val:.4f} gnorm={last_gnorm_val:.3f} lr={lr:.2e} | "
+                        f"loss={last_loss_val:.4f} lse={lse_rms:.2f} gnorm={last_gnorm_val:.3f} lr={lr:.2e} | "
                         f"tps={tps:9,.0f} ({step_ms:6.1f}ms) hbm={peak_hbm:.2f}G | "
-                        f"moe={mr:.2f} sink={sink_abs:.4f} | eta={eta_h:.1f}h",
+                        f"moe={mr:.2f} sink={sink_abs:.4f} lm={lm_std:.4f} nm={nm_mean:.2f} | eta={eta_h:.1f}h",
                         flush=True,
                     )
 

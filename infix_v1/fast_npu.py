@@ -419,6 +419,95 @@ def _swiglu_maybe_clamped(gu: torch.Tensor, limit: float, use_triton_csw: bool) 
 # ──────────────────────────────────────────────────────────────────────────
 # 5. Surgical Model Patching
 # ──────────────────────────────────────────────────────────────────────────
+class FastNpuLinearCEZLoss(torch.autograd.Function):
+    """Exact BF16 Linear + fused npu_cross_entropy_loss + exact FP32-precision z-loss.
+
+    Exploits the exact algebraic decomposition for dz_CE = (p - one_hot(y)) / N and s = 2 * z_scale * lse:
+      dz_total = (1 + s) * dz_CE + (s / N) * one_hot(y)
+      dH_total = (1 + s) * (dz_CE @ W) + (s / N) * W[y]
+      dW_total = (dz_CE^T @ h) + (dz_CE^T @ (s * h)) + scatter_add(y, (s / N) * h)
+    Preserves full FP32 z-loss precision even at |lse| ~ 0.01 (never adds small s to 1.0 in BF16).
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        h: torch.Tensor,
+        weight: torch.Tensor,
+        labels: torch.Tensor,
+        z_scale: float,
+        out_stats: Optional[list] = None,
+    ) -> torch.Tensor:
+        N = h.shape[0]
+        z_scale = float(z_scale)
+        need_grad = ctx.needs_input_grad[0] or ctx.needs_input_grad[1]
+        safe_y = labels.clamp(0, weight.shape[0] - 1)
+        ar = torch.arange(N, device=h.device, dtype=torch.long)
+
+        if not need_grad:
+            logits = F.linear(h, weight)
+            ce_raw, logp, _, _ = torch_npu.npu_cross_entropy_loss(logits, labels, reduction="mean")
+            ce_loss = ce_raw.reshape(()).float()
+            if z_scale > 0.0:
+                lse = logits[ar, safe_y].float() - logp[ar, safe_y].float()
+                zl_loss = z_scale * (lse * lse).mean()
+            else:
+                zl_loss = torch.zeros((), dtype=torch.float32, device=h.device)
+            if out_stats is not None:
+                out_stats.append((ce_loss.detach(), zl_loss.detach()))
+            return ce_loss + zl_loss
+
+        h_det = h.detach()
+        w_det = weight.detach()
+        with torch.enable_grad():
+            logits = F.linear(h_det, w_det)
+            logits_req = logits.detach().requires_grad_(True)
+            ce_raw, logp, _, _ = torch_npu.npu_cross_entropy_loss(logits_req, labels, reduction="mean")
+            ce_loss = ce_raw.reshape(())
+
+        lse = logits[ar, safe_y].float() - logp[ar, safe_y].float()
+        zl_loss = (z_scale * (lse * lse).mean()) if z_scale > 0.0 else torch.zeros((), dtype=torch.float32, device=h.device)
+        tot_loss = ce_loss.float() + zl_loss
+        if out_stats is not None:
+            out_stats.append((ce_loss.detach().float(), zl_loss.detach().float()))
+
+        (g,) = torch.autograd.grad(ce_loss, logits_req, torch.ones_like(ce_loss))
+        del logits, logits_req, logp, ce_raw
+
+        inv_N = 1.0 / float(N)
+        s = (2.0 * z_scale) * lse
+        dH = None
+        dW = None
+        if ctx.needs_input_grad[0]:
+            dH_ce = torch.mm(g, w_det)
+            if z_scale > 0.0:
+                w_y = w_det.index_select(0, safe_y).float()
+                dH = ((1.0 + s).unsqueeze(1) * dH_ce.float() + (s * inv_N).unsqueeze(1) * w_y).to(h.dtype)
+            else:
+                dH = dH_ce
+        if ctx.needs_input_grad[1]:
+            dW_ce = torch.mm(g.t(), h_det)
+            if z_scale > 0.0:
+                h_s = (s.unsqueeze(1) * h_det.float()).to(g.dtype)
+                dW_z1 = torch.mm(g.t(), h_s)
+                dW_fp32 = dW_ce.float()
+                dW_fp32.add_(dW_z1.float())
+                dW_fp32.index_add_(0, safe_y, (s * inv_N).unsqueeze(1) * h_det.float())
+                dW = dW_fp32
+            else:
+                dW = dW_ce
+        ctx.save_for_backward(dH, dW)
+        ctx.w_dtype = weight.dtype
+        return tot_loss
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        dH, dW = ctx.saved_tensors
+        gh = dH * grad_out.to(dH.dtype) if dH is not None else None
+        gw = (dW.float() * grad_out.float()).to(ctx.w_dtype) if dW is not None else None
+        return gh, gw, None, None, None
+
+
 @dataclass
 class FastNPUConfig:
     use_npu_rmsnorm: bool = True
@@ -435,6 +524,7 @@ class FastNPUConfig:
     use_mxfp8_linear: bool = False
     use_mxfp8_lm_head: bool = False
     use_mxfp8_moe: bool = False
+    z_loss_weight: float = 0.0
 
 
 def patch_infix_fast_npu(model: nn.Module, cfg: FastNPUConfig) -> nn.Module:
@@ -668,6 +758,12 @@ def patch_infix_fast_npu(model: nn.Module, cfg: FastNPUConfig) -> nn.Module:
                     # Slice [B, S-1, H] BEFORE lm_head (67 MB instead of 8.4 GB!)
                     h_flat = hidden_states[:, :-1, :].reshape(-1, hidden_states.shape[-1])
                     l_flat = labels[:, 1:].reshape(-1)
+                eff_z = float(_cfg.z_loss_weight) if self.training else 0.0
+                if _use_fce and eff_z > 0.0 and not _cfg.use_mxfp8_lm_head and self.lm_head.bias is None:
+                    stats: list = []
+                    loss = FastNpuLinearCEZLoss.apply(h_flat, self.lm_head.weight, l_flat, eff_z, stats)
+                    self._last_ce_loss, self._last_z_loss = stats[0]
+                    return InfixV1CausalLMOutputWithPast(loss=loss, logits=None, past_key_values=outputs.past_key_values)
                 _mx_lm = _cfg.use_mxfp8_lm_head
                 if _mx_lm and h_flat.shape[0] % 32 == 0 and h_flat.shape[1] % 32 == 0 and self.lm_head.weight.shape[0] % 32 == 0:
                     logits = MXFP8LinearFunction.apply(h_flat, self.lm_head.weight)
@@ -677,6 +773,8 @@ def patch_infix_fast_npu(model: nn.Module, cfg: FastNPUConfig) -> nn.Module:
                     loss = torch_npu.npu_cross_entropy_loss(logits, l_flat, reduction="mean")[0].reshape(())
                 else:
                     loss = F.cross_entropy(logits.float(), l_flat)
+                self._last_ce_loss = loss.detach().float()
+                self._last_z_loss = None
                 return InfixV1CausalLMOutputWithPast(loss=loss, logits=None, past_key_values=outputs.past_key_values)
 
             slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep

@@ -31,6 +31,10 @@ Single-NPU (**Ascend 950PR**, 128 GiB HBM, CANN `9.3.0-beta.2`) training, verifi
   - **`mini` (`1.90B`)**: **`33,886 → 81,650 tok/s` (`2.41×`)** (`61,483 tok/s` pure BF16; `70,620 tok/s` MXFP8 `mbs=8`; `81,650 tok/s` MXFP8 `mbs=16, ga=8`).
   - **Real 100-step (`13.1M`-token) FineWeb-Edu convergence parity**: `baseline_bf16` **`6.67422`** vs `opt_bf16` **`6.67627` (`+0.00205`, `1.83×`)** vs `opt_mxfp8_hidden` **`6.67871` (`+0.00449`, `1.90×`)** vs `opt_mxfp8_full` **`6.68994` (`+0.01572`, `2.07×`)**.
   - **Updated `md` (`1.03B`) ETA on 1× Ascend 950PR**: Chinchilla `15.4B` drops **`89.5h → 39.6h` (`1.6 days`)**; `100B` practical limit drops **`24.2d → 10.7d`** (`35.7h` on 8× 950PR).
+- **Long-horizon pretraining bring-up, logit-drift diagnosis (`FastNpuLinearCEZLoss`), and paused `1.90B`-token checkpoint (`results_pretrain_15b/`)**:
+  - Diagnosed and fixed severe v1 logit drift (`mxfp8_full`, `lr=5.0e-4`, no z-loss → `mean=-283.85`, BF16 ULP `2.0` adding `+0.184` loss, `L9.share` rank-1 saturation; discovered CANN `9.3.0-beta.2` `npu_cross_entropy_loss` silently ignores `lse_square_scale_for_zloss`).
+  - Implemented exact algebraic FP32-precision **`FastNpuLinearCEZLoss`** (`cos_dH=0.999996 / cos_dW=0.999999`) + DeepSeek-V3 `mxfp8_hid` (BF16 `lm_head`) + `lr=3.7e-4` + pure-Rust runway-aware streaming producer (`15.95B` tokens prepared on disk, `239` shards, strictly disjoint from `shard 0` val sets).
+  - Cleanly paused at **`step=7,247` (`1.900B` tokens, `6.33h`, `83,200 tok/s`, `54.95 GiB` HBM)**: **`comp=2.75773` (`ppl=15.76`, `web=3.1924 / know=2.8821 / math=2.1987`)**, beating v1 by **`-0.4120` loss (`-33.8%` PPL)** at `1.01B` tokens (`2.91443` vs `3.32642`).
 - Also preserves the initial **`16.78M`-token 6-model baseline** (with `6L` depth controls `xs`, `sm`) under `results/`.
 
 ![InfiX-V1 100.66M-Token Single-NPU Scaling Law Validation](results_100m/figures/infix_v1_scaling_law.png)
@@ -291,6 +295,42 @@ DeepSeek-V3 / MindSpeed-inspired training optimizations tailored for **Ascend 95
 | Chinchilla (`20× N_tot`) | `15.4B` | `89.5 h` | **`39.6 h` (`1.6 d`)** | `5.5 h` |
 | Chinchilla (`20× N_all`) | `20.7B` | `120.3 h` | **`53.2 h` (`2.2 d`)** | `7.4 h` |
 | Practical Limit (`~130× N_tot`) | `100B` | `581.0 h` (`24.2 d`) | **`257.0 h` (`10.7 d`)** | `35.7 h` |
+
+---
+
+### 4.7 Long-Horizon Pretraining Bring-Up, Logit-Drift Diagnosis & Paused `1.90B`-Token Checkpoint (`results_pretrain_15b/`)
+
+Production 3-domain pretraining pipeline (`FineWeb-Edu 55%` / `Wikipedia-EN 23%` / `FineMath-4+ 22%`, `262,144 tok/step`, `mbs=16, ga=8`, `FastBF16MasterMuon` + `WSD` + `router_bias gamma=0.001`) implemented in [`scripts/stream_prepare_15b.py`](scripts/stream_prepare_15b.py), [`scripts/train_long_npu.py`](scripts/train_long_npu.py), and [`scripts/analyze_pretrain_15b.py`](scripts/analyze_pretrain_15b.py). All `15.95B` tokens (`web 130 / knowledge 55 / math 54` `uint32` shards, strictly skipping shard `0`) are tokenized and cached locally on `A5_TTyPF` EVS disk via pure-Rust Rayon `tokenizers` (`3.7–4.2M tok/s`, `<1.2 GiB` RSS, runway-aware deficit scheduling).
+
+#### Forensic Diagnosis of v1 Logit Drift (`results_pretrain_15b/v1_logit_drift_summary.json`)
+
+The initial v1 run (`mxfp8_full`, `lr_max=5.0e-4`, no `z-loss`, `101.2k tok/s`, `47.83 GiB` HBM) reversed after `step=2,880` (`3.24150 → 3.32642` at `step=3,840`, `grad_norm 0.60 → 1.04`, stopped at `step=4,480`). CPU FP32/SVD forensics on `step_003840_1.01B` uncovered:
+- **Severe negative logit drift**: `logits mean=-283.85` (`min=-302.19`, `max_logit mean=-266.21`), pushing values into **BF16 ULP = `2.0`** (`FP32 loss = 3.460` vs `BF16 loss = 3.644`, a **`+0.184`** quantization floor).
+- **Rank-1 output collapse**: untied `lm_head` row norms inflated to `~3.62` (pairwise cosine **`0.9511`**, top singular value `78.5` vs `3.81`); `model.norm.weight` climbed to `2.65`; `L9.share` (`SwiGLU limit=16`) saturated to `tok_norm=4,877` (`L9.out=3,845`).
+- **CANN `9.3.0-beta.2` silent-ignore bug**: `torch_npu.npu_cross_entropy_loss(..., lse_square_scale_for_zloss=0.1)` silently ignores `z-loss` (`sum_grad ≈ 0.000` vs FP32 reference `-7.94`).
+
+#### v2 Fix & Paused `1.90B`-Token Validation (`results_pretrain_15b/`)
+
+1. **`FastNpuLinearCEZLoss`** ([`infix_v1/fast_npu.py`](infix_v1/fast_npu.py)): exact algebraic decomposition reusing fused `npu_cross_entropy_loss` + exact FP32-precision `z-loss` gradients (`z=1e-4`: `cos_dH=0.999996`, `cos_dW=0.999999`; `+36 ms/mb`, zero extra peak HBM).
+2. **DeepSeek-V3 `mxfp8_hid` policy**: `MXFP8` on hidden linears only, **Pure BF16 `lm_head`**, `lr_max=3.7e-4 → 2.0e-5`, live telemetry (`lse_rms`, `lm_head_std`, `final_norm_mean`).
+3. **Graceful pause**: paused cleanly via `SIGTERM` at **`step=7,247` (`1.900B` tokens, `6.33h` wall, `83,200 tok/s`, `54.95 GiB` HBM)** to pivot compute toward `A3` architecture ablations; `ckpt_latest.pt` (`7.26 GiB`), `hf_ckpts/step_007247_1.90B_paused`, and all `239` shards remain preserved on `A5_TTyPF` EVS disk for `--resume auto`.
+
+![InfiX-V1 md (1.03B) Single-NPU Ascend 950PR Pretraining — 1.90B Tokens](results_pretrain_15b/figures/infix_v1_pretrain_15b.png)
+
+| Step | Tokens | Web Loss | Knowledge Loss | Math Loss | **v2 Comp (PPL)** | v1 Comp (PPL) | v2 vs v1 |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| `0` | `0.000B` | `11.7676` | `11.7910` | `11.7705` | `11.77637 (130140)` | `11.77637 (130140)` | `0.0000` |
+| `960` | `0.252B` | `4.1143` | `3.8584` | `3.2119` | `3.72819 (41.60)` | `3.71794 (41.18)` | `+0.0103` |
+| `1,920` | `0.503B` | `3.5891` | `3.2922` | `2.6577` | **`3.17969 (24.04)`** | `3.29972 (27.11)` | **`-0.1200`** |
+| `2,880` | `0.755B` | `3.4294` | `3.1169` | `2.4735` | **`3.00663 (20.22)`** | `3.24150 (25.57)` | **`-0.2349`** |
+| `3,840` | `1.007B` | `3.3401` | `3.0244` | `2.3788` | **`2.91443 (18.44)`** | `3.32642 (27.84)` | **`-0.4120` (`-33.8%` PPL)** |
+| `4,800` | `1.258B` | `3.2866` | `2.9663` | `2.3146` | `2.85583 (17.39)` | — | — |
+| `5,760` | `1.510B` | `3.2432` | `2.9189` | `2.2522` | `2.80477 (16.52)` | — | — |
+| `6,720` | `1.762B` | `3.2114` | `2.9038` | `2.2131` | `2.77612 (16.06)` | — | — |
+| **`7,247` (paused)** | **`1.900B`** | **`3.1924`** | **`2.8821`** | **`2.1987`** | **`2.75773 (15.76)`** | — | — |
+
+- **Stabilized telemetry at pause (`step=7,232`)**: `lse_rms = 6.25` (down monotonically from `12.75` peak), `lm_head_std = 0.0371` (capped vs v1 `0.113+`), `final_norm_mean = 2.00` (plateaued vs v1 `2.65+`), `grad_norm = 0.488`, `moe max/mean = 1.34`, `|sink| = 0.5879`.
+- **Qualitative probes (`results_pretrain_15b/samples.md`)**: between `1.01B` and `1.90B`, `wiki` jumps from `"Earth's highest mountain ... located in the northern hemisphere of the Earth's orbit"` to `"located in the Himalayan Mountains. It is the highest peak in the world"`; `math` transitions to `"Let x be the distance traveled... d = 60x"`.
 
 ---
 

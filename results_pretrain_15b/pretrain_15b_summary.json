@@ -1,0 +1,245 @@
+{
+  "total_steps": 7232,
+  "tokens_seen": 1899757568,
+  "final_eval": {
+    "type": "eval",
+    "tag": "paused",
+    "step": 7247,
+    "tokens_seen": 1899757568,
+    "tokens_by_domain": {
+      "web": 1044867072,
+      "knowledge": 436944896,
+      "math": 417945600
+    },
+    "val_web": 3.1923828125,
+    "val_knowledge": 2.882080078125,
+    "val_math": 2.19873046875,
+    "val_loss": 2.7577311197916665,
+    "val_ppl": 15.76403563391452,
+    "best_val_loss": 2.7577311197916665,
+    "wall_train_s": 22778.622125426307,
+    "eval_s": 5.988113112747669,
+    "timestamp": "2026-12-25T16:59:23Z"
+  },
+  "best_eval": {
+    "type": "eval",
+    "tag": "paused",
+    "step": 7247,
+    "tokens_seen": 1899757568,
+    "tokens_by_domain": {
+      "web": 1044867072,
+      "knowledge": 436944896,
+      "math": 417945600
+    },
+    "val_web": 3.1923828125,
+    "val_knowledge": 2.882080078125,
+    "val_math": 2.19873046875,
+    "val_loss": 2.7577311197916665,
+    "val_ppl": 15.76403563391452,
+    "best_val_loss": 2.7577311197916665,
+    "wall_train_s": 22778.622125426307,
+    "eval_s": 5.988113112747669,
+    "timestamp": "2026-12-25T16:59:23Z"
+  },
+  "mean_tok_per_s_mxfp8": 83199.83950150794,
+  "mean_tok_per_s_bf16": 0.0,
+  "peak_hbm_gb": 54.94550848007202,
+  "wall_train_hours": 6.327395034840641,
+  "power_law_composite_B": {
+    "E": 2.585497007820005,
+    "B": 0.3229344557738256,
+    "beta": 0.9145629934312739,
+    "R2": 0.9995463713876331,
+    "RMSE": 0.006467016777330677
+  },
+  "power_law_web_B": {
+    "E": 3.0394940992127624,
+    "B": 0.2959882924264763,
+    "beta": 0.9330833345124836,
+    "R2": 0.9994046687766922,
+    "RMSE": 0.007014412111292793
+  },
+  "num_evals": 9,
+  "eval_history": [
+    {
+      "type": "eval",
+      "tag": "step0",
+      "step": 0,
+      "tokens_seen": 0,
+      "tokens_by_domain": {
+        "web": 0,
+        "knowledge": 0,
+        "math": 0
+      },
+      "val_web": 11.767578125,
+      "val_knowledge": 11.791015625,
+      "val_math": 11.7705078125,
+      "val_loss": 11.7763671875,
+      "val_ppl": 130140.1450347372,
+      "best_val_loss": 11.7763671875,
+      "wall_train_s": 0.0,
+      "eval_s": 5.949479473754764,
+      "timestamp": "2026-12-25T10:37:13Z"
+    },
+    {
+      "type": "eval",
+      "tag": "periodic",
+      "step": 960,
+      "tokens_seen": 251658240,
+      "tokens_by_domain": {
+        "web": 138412032,
+        "knowledge": 57880576,
+        "math": 55365632
+      },
+      "val_web": 4.1142578125,
+      "val_knowledge": 3.8583984375,
+      "val_math": 3.2119140625,
+      "val_loss": 3.7281901041666665,
+      "val_ppl": 41.603741543265954,
+      "best_val_loss": 3.7281901041666665,
+      "wall_train_s": 3003.2425044765696,
+      "eval_s": 5.57185197994113,
+      "timestamp": "2026-12-25T11:27:21Z"
+    },
+    {
+      "type": "eval",
+      "tag": "periodic",
+      "step": 1920,
+      "tokens_seen": 503316480,
+      "tokens_by_domain": {
+        "web": 276824064,
+        "knowledge": 115763200,
+        "math": 110729216
+      },
+      "val_web": 3.589111328125,
+      "val_knowledge": 3.292236328125,
+      "val_math": 2.65771484375,
+      "val_loss": 3.1796875,
+      "val_ppl": 24.039240115615065,
+      "best_val_loss": 3.1796875,
+      "wall_train_s": 6027.992478442378,
+      "eval_s": 5.560638767667115,
+      "timestamp": "2026-12-25T12:17:52Z"
+    },
+    {
+      "type": "eval",
+      "tag": "periodic",
+      "step": 2880,
+      "tokens_seen": 754974720,
+      "tokens_by_domain": {
+        "web": 415236096,
+        "knowledge": 173643776,
+        "math": 166094848
+      },
+      "val_web": 3.429443359375,
+      "val_knowledge": 3.116943359375,
+      "val_math": 2.4735107421875,
+      "val_loss": 3.0066324869791665,
+      "val_ppl": 20.219196743837358,
+      "best_val_loss": 3.0066324869791665,
+      "wall_train_s": 9054.465758319013,
+      "eval_s": 5.5793685065582395,
+      "timestamp": "2026-12-25T13:08:24Z"
+    },
+    {
+      "type": "eval",
+      "tag": "periodic",
+      "step": 3840,
+      "tokens_seen": 1006632960,
+      "tokens_by_domain": {
+        "web": 553648128,
+        "knowledge": 231526400,
+        "math": 221458432
+      },
+      "val_web": 3.340087890625,
+      "val_knowledge": 3.0244140625,
+      "val_math": 2.3787841796875,
+      "val_loss": 2.9144287109375,
+      "val_ppl": 18.438275808012353,
+      "best_val_loss": 2.9144287109375,
+      "wall_train_s": 12080.960369756445,
+      "eval_s": 5.59979426022619,
+      "timestamp": "2026-12-25T13:58:56Z"
+    },
+    {
+      "type": "eval",
+      "tag": "periodic",
+      "step": 4800,
+      "tokens_seen": 1258291200,
+      "tokens_by_domain": {
+        "web": 692060160,
+        "knowledge": 289406976,
+        "math": 276824064
+      },
+      "val_web": 3.28662109375,
+      "val_knowledge": 2.96630859375,
+      "val_math": 2.3145751953125,
+      "val_loss": 2.8558349609375,
+      "val_ppl": 17.388950242100965,
+      "best_val_loss": 2.8558349609375,
+      "wall_train_s": 15107.642882287502,
+      "eval_s": 5.614342384040356,
+      "timestamp": "2026-12-25T14:49:36Z"
+    },
+    {
+      "type": "eval",
+      "tag": "periodic",
+      "step": 5760,
+      "tokens_seen": 1509949440,
+      "tokens_by_domain": {
+        "web": 830472192,
+        "knowledge": 347287552,
+        "math": 332189696
+      },
+      "val_web": 3.2431640625,
+      "val_knowledge": 2.9189453125,
+      "val_math": 2.252197265625,
+      "val_loss": 2.8047688802083335,
+      "val_ppl": 16.52325661309649,
+      "best_val_loss": 2.8047688802083335,
+      "wall_train_s": 18136.09069938492,
+      "eval_s": 5.57949026953429,
+      "timestamp": "2026-12-25T15:40:10Z"
+    },
+    {
+      "type": "eval",
+      "tag": "periodic",
+      "step": 6720,
+      "tokens_seen": 1761607680,
+      "tokens_by_domain": {
+        "web": 968884224,
+        "knowledge": 405170176,
+        "math": 387553280
+      },
+      "val_web": 3.21142578125,
+      "val_knowledge": 2.90380859375,
+      "val_math": 2.213134765625,
+      "val_loss": 2.776123046875,
+      "val_ppl": 16.05664924360286,
+      "best_val_loss": 2.776123046875,
+      "wall_train_s": 21163.67513621133,
+      "eval_s": 5.5916633810848,
+      "timestamp": "2026-12-25T16:30:43Z"
+    },
+    {
+      "type": "eval",
+      "tag": "paused",
+      "step": 7247,
+      "tokens_seen": 1899757568,
+      "tokens_by_domain": {
+        "web": 1044867072,
+        "knowledge": 436944896,
+        "math": 417945600
+      },
+      "val_web": 3.1923828125,
+      "val_knowledge": 2.882080078125,
+      "val_math": 2.19873046875,
+      "val_loss": 2.7577311197916665,
+      "val_ppl": 15.76403563391452,
+      "best_val_loss": 2.7577311197916665,
+      "wall_train_s": 22778.622125426307,
+      "eval_s": 5.988113112747669,
+      "timestamp": "2026-12-25T16:59:23Z"
+    }
+  ]
+}

@@ -85,7 +85,11 @@ def main() -> None:
         "tokens_seen": int(eval_recs[-1]["tokens_seen"]),
         "final_eval": eval_recs[-1],
         "best_eval": min(eval_recs, key=lambda r: r["val_loss"]),
-        "mean_tok_per_s_mxfp8": float(np.mean([r["tok_per_s"] for r in train_recs if r.get("precision_mode") == "mxfp8_full" and r["step"] > 64])) if train_recs else 0.0,
+        "mean_tok_per_s_mxfp8": (
+            float(np.mean([r["tok_per_s"] for r in train_recs if str(r.get("precision_mode", "")).startswith("mxfp8") and r["step"] > 64]))
+            if any(str(r.get("precision_mode", "")).startswith("mxfp8") and r["step"] > 64 for r in train_recs)
+            else 0.0
+        ),
         "mean_tok_per_s_bf16": float(np.mean([r["tok_per_s"] for r in train_recs if r.get("precision_mode") == "bf16"])) if any(r.get("precision_mode") == "bf16" for r in train_recs) else 0.0,
         "peak_hbm_gb": float(max((r["peak_hbm_gb"] for r in train_recs), default=0.0)),
         "wall_train_hours": float(eval_recs[-1].get("wall_train_s", 0.0) / 3600.0),

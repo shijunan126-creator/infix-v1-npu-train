@@ -56,8 +56,9 @@ DOMAIN_SPECS = {
     },
 }
 
-# Round-robin cadence ~5:2:2 matching 55/23/22 mix
-ROUND_ROBIN_PLAN = ("web", "knowledge", "web", "math", "web", "knowledge", "web", "math", "web")
+# Scheduling picks the domain with the lowest buffered runway fraction relative to
+# `targets` (8.70B : 3.65B : 3.60B, matching 55:23:22) because parquet sizes differ
+# ~5.5x across domains (~725M tok/file on web vs ~127-148M tok/file on knowledge/math).
 MAX_DOC_CHARS = 200_000
 MAX_BATCH_CHARS = 4_000_000
 
@@ -409,6 +410,22 @@ def parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
+def _read_consumed_tokens(committed_file: Path) -> dict[str, int]:
+    consumed = {d: 0 for d in DOMAINS}
+    if not committed_file.exists():
+        return consumed
+    try:
+        cur = json.loads(committed_file.read_text(encoding="utf-8"))
+        domains_cur = cur.get("domains", {})
+        for d in DOMAINS:
+            info = domains_cur.get(d)
+            if isinstance(info, dict):
+                consumed[d] = int(info.get("tokens_consumed", 0))
+    except Exception:
+        pass
+    return consumed
+
+
 def main() -> None:
     args = parse_args()
     # Configure pure-Rust Rayon thread pool BEFORE importing tokenizers!
@@ -488,18 +505,29 @@ def main() -> None:
 
     t_global = time.perf_counter()
     tokens_this_run = 0
-    rr_idx = 0
 
     while _any_needs_more():
-        chosen: Optional[str] = None
-        for _ in range(len(ROUND_ROBIN_PLAN)):
-            cand = ROUND_ROBIN_PLAN[rr_idx % len(ROUND_ROBIN_PLAN)]
-            rr_idx += 1
-            if _domain_needs_more(cand):
-                chosen = cand
-                break
-        if chosen is None:
+        cands = [d for d in DOMAINS if _domain_needs_more(d)]
+        if not cands:
             break
+        if in_bootstrap:
+            chosen = min(cands, key=lambda d: writers[d].shard_idx / max(1, bootstrap_counts.get(d, 1)))
+        else:
+            consumed = _read_consumed_tokens(committed_file)
+
+            def _sched_key(dom: str) -> tuple[float, float]:
+                committed_tok = writers[dom].shard_idx * args.shard_tokens
+                runway_frac = (committed_tok - consumed[dom]) / float(max(1, targets[dom]))
+                prog_frac = writers[dom].total_tokens / float(max(1, targets[dom]))
+                return (runway_frac, prog_frac)
+
+            chosen = min(cands, key=_sched_key)
+            sched_summary = " ".join(
+                f"{dom}:buf={(writers[dom].shard_idx * args.shard_tokens - consumed[dom])/1e6:.0f}M"
+                f"({(writers[dom].shard_idx * args.shard_tokens - consumed[dom])/max(1, targets[dom])*100:.1f}%)"
+                for dom in DOMAINS
+            )
+            print(f"[SCHED] pick={chosen} | {sched_summary}", flush=True)
 
         d = chosen
         ds = state["domains"][d]
