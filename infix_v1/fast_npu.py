@@ -16,9 +16,12 @@ and fast vectorized optimizers with exact HuggingFace weight compatibility:
 from __future__ import annotations
 
 import math
+import os
 import queue
+import shutil
 import threading
 import types
+import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -436,6 +439,7 @@ class FastNPUConfig:
 
 def patch_infix_fast_npu(model: nn.Module, cfg: FastNPUConfig) -> nn.Module:
     """Apply surgical Ascend 950PR optimizations to an InfixV1ForCausalLM in-place."""
+    model._fast_npu_cfg = cfg
     if cfg.use_npu_rmsnorm:
         for mod in model.modules():
             if isinstance(mod, InfixV1RMSNorm):
@@ -463,7 +467,7 @@ def patch_infix_fast_npu(model: nn.Module, cfg: FastNPUConfig) -> nn.Module:
             _bsnd=cfg.use_bsnd_fa,
             _tsink=cfg.use_triton_sink,
             _trope=cfg.use_triton_rope,
-            _mx=cfg.use_mxfp8_linear,
+            _cfg=cfg,
         ):
             def _attn_fwd(
                 self: InfixV1Attention,
@@ -475,6 +479,7 @@ def patch_infix_fast_npu(model: nn.Module, cfg: FastNPUConfig) -> nn.Module:
                 position_embeddings=None,
                 **kwargs,
             ):
+                _mx = _cfg.use_mxfp8_linear
                 bs, seq, _ = hidden_states.shape
                 if _fqkv:
                     qkv = _lin(hidden_states, self.qkv_proj, _mx)
@@ -557,8 +562,9 @@ def patch_infix_fast_npu(model: nn.Module, cfg: FastNPUConfig) -> nn.Module:
                 mlp.gate_up_proj = gu
                 del mlp.gate_proj, mlp.up_proj
 
-            def _make_mlp_fwd(_fgu=cfg.use_fused_dense_gu, _mx=cfg.use_mxfp8_linear, _tcsw=cfg.use_triton_cswiglu):
+            def _make_mlp_fwd(_fgu=cfg.use_fused_dense_gu, _cfg=cfg, _tcsw=cfg.use_triton_cswiglu):
                 def _mlp_fwd(self: InfixV1MLP, x: torch.Tensor) -> torch.Tensor:
+                    _mx = _cfg.use_mxfp8_linear
                     if _fgu:
                         gu = _lin(x, self.gate_up_proj, _mx)
                         h = _swiglu_maybe_clamped(gu, self.limit, _tcsw)
@@ -585,10 +591,9 @@ def patch_infix_fast_npu(model: nn.Module, cfg: FastNPUConfig) -> nn.Module:
             )
             del moe.gate_proj, moe.up_proj
 
-        def _make_moe_fwd(_fmoe=cfg.use_fused_moe_gu, _mxm=cfg.use_mxfp8_moe, _tcsw=cfg.use_triton_cswiglu):
-            gmm_fn = MXFP8GroupedMatmulFwdFunction if _mxm else NpuGroupedMatmulCountsFunction
-
+        def _make_moe_fwd(_fmoe=cfg.use_fused_moe_gu, _cfg=cfg, _tcsw=cfg.use_triton_cswiglu):
             def _moe_fwd(self: InfixV1MoEMLP, hidden_states: torch.Tensor) -> torch.Tensor:
+                gmm_fn = MXFP8GroupedMatmulFwdFunction if _cfg.use_mxfp8_moe else NpuGroupedMatmulCountsFunction
                 bs, seq, hd = hidden_states.shape
                 x = hidden_states.view(-1, hd)
                 if self.need_fp32_gate:
@@ -628,7 +633,7 @@ def patch_infix_fast_npu(model: nn.Module, cfg: FastNPUConfig) -> nn.Module:
     # Pre-lm_head slicing (MASSIVE win: never slice [B, S, 129280]!) + npu_cross_entropy_loss + optional MXFP8 lm_head
     if cfg.use_fast_ce or cfg.use_mxfp8_lm_head:
         _use_fce = cfg.use_fast_ce
-        _mx_lm = cfg.use_mxfp8_lm_head
+        _cfg = cfg
         _preshift = cfg.preshift_labels
 
         def _fast_causal_fwd(
@@ -663,6 +668,7 @@ def patch_infix_fast_npu(model: nn.Module, cfg: FastNPUConfig) -> nn.Module:
                     # Slice [B, S-1, H] BEFORE lm_head (67 MB instead of 8.4 GB!)
                     h_flat = hidden_states[:, :-1, :].reshape(-1, hidden_states.shape[-1])
                     l_flat = labels[:, 1:].reshape(-1)
+                _mx_lm = _cfg.use_mxfp8_lm_head
                 if _mx_lm and h_flat.shape[0] % 32 == 0 and h_flat.shape[1] % 32 == 0 and self.lm_head.weight.shape[0] % 32 == 0:
                     logits = MXFP8LinearFunction.apply(h_flat, self.lm_head.weight)
                 else:
@@ -731,7 +737,8 @@ class FastBF16MasterMuon:
 
         buf_dtype = torch.bfloat16 if self.bf16_buf else torch.float32
         self.muon_slabs: list[tuple[list[nn.Parameter], list[slice], torch.Tensor, torch.Tensor, torch.Tensor, float, tuple[int, int]]] = []
-        slab_buckets: dict[tuple[tuple[int, int], float], list[tuple[nn.Parameter, slice, torch.Tensor]]] = {}
+        self._muon_slab_keys: list[list[tuple[str, int, int]]] = []
+        slab_buckets: dict[tuple[tuple[int, int], float], list[tuple[str, nn.Parameter, slice, torch.Tensor]]] = {}
 
         for name, p in named_params:
             if not p.requires_grad:
@@ -750,15 +757,15 @@ class FastBF16MasterMuon:
                 elif name.endswith(".gate_up_proj.weight"):
                     twoI, H = p.shape
                     I = twoI // 2
-                    slab_buckets.setdefault(((I, H), wd), []).append((p, slice(0, I), master[:I]))
-                    slab_buckets.setdefault(((I, H), wd), []).append((p, slice(I, twoI), master[I:]))
+                    slab_buckets.setdefault(((I, H), wd), []).append((name, p, slice(0, I), master[:I]))
+                    slab_buckets.setdefault(((I, H), wd), []).append((name, p, slice(I, twoI), master[I:]))
                 elif name.endswith(".qkv_proj.weight") and name in self.qkv_sizes_map:
                     off = 0
                     for sz in self.qkv_sizes_map[name]:
-                        slab_buckets.setdefault(((sz, p.shape[1]), wd), []).append((p, slice(off, off + sz), master[off : off + sz]))
+                        slab_buckets.setdefault(((sz, p.shape[1]), wd), []).append((name, p, slice(off, off + sz), master[off : off + sz]))
                         off += sz
                 else:
-                    slab_buckets.setdefault((tuple(p.shape), wd), []).append((p, slice(0, p.shape[0]), master))
+                    slab_buckets.setdefault((tuple(p.shape), wd), []).append((name, p, slice(0, p.shape[0]), master))
             else:
                 m = torch.zeros_like(master)
                 v = torch.zeros_like(master)
@@ -766,12 +773,14 @@ class FastBF16MasterMuon:
 
         # Build pre-stacked contiguous 3D slabs for all 2D Muon matrices (up to 7.38x faster NS5!)
         for (shape, wd), items in slab_buckets.items():
-            ps = [x[0] for x in items]
-            sls = [x[1] for x in items]
-            M_slab = torch.stack([x[2] for x in items], dim=0).contiguous()
+            keys = [(x[0], int(x[2].start), int(x[2].stop)) for x in items]
+            ps = [x[1] for x in items]
+            sls = [x[2] for x in items]
+            M_slab = torch.stack([x[3] for x in items], dim=0).contiguous()
             B_slab = torch.zeros(M_slab.shape, dtype=buf_dtype, device=M_slab.device)
             G_slab = torch.empty(M_slab.shape, dtype=buf_dtype, device=M_slab.device)
             self.muon_slabs.append((ps, sls, M_slab, B_slab, G_slab, wd, shape))
+            self._muon_slab_keys.append(keys)
 
     def set_lr(self, lr: float) -> None:
         self.lr = float(lr)
@@ -914,6 +923,168 @@ class FastBF16MasterMuon:
                 p.data.copy_(m_val.to(p.dtype))
 
         GLOBAL_MX_CACHE.clear()
+
+    @torch.no_grad()
+    def state_dict(self) -> dict:
+        return {
+            "step_count": int(self.step_count),
+            "muon_entries": {
+                name: {
+                    "master": master.detach().cpu().clone(),
+                    "buf": buf.detach().cpu().clone(),
+                }
+                for name, _, master, buf, _, _, _ in self.muon_entries
+            },
+            "muon_slabs": [
+                {
+                    "keys": list(keys),
+                    "shape": tuple(shape),
+                    "wd": float(wd),
+                    "M_slab": M_slab.detach().cpu().clone(),
+                    "B_slab": B_slab.detach().cpu().clone(),
+                }
+                for (ps, sls, M_slab, B_slab, _, wd, shape), keys in zip(self.muon_slabs, self._muon_slab_keys)
+            ],
+            "adamw_entries": {
+                name: {
+                    "master": master.detach().cpu().clone(),
+                    "m": m.detach().cpu().clone(),
+                    "v": v.detach().cpu().clone(),
+                }
+                for name, _, master, m, v, _ in self.adamw_entries
+            },
+        }
+
+    @torch.no_grad()
+    def load_state_dict(self, sd: dict) -> None:
+        self.step_count = int(sd["step_count"])
+
+        # 1. 3D Muon entries
+        sd_muon = sd["muon_entries"]
+        cur_muon_keys = {e[0] for e in self.muon_entries}
+        if cur_muon_keys != set(sd_muon.keys()):
+            raise KeyError(f"muon_entries mismatch: missing={cur_muon_keys - set(sd_muon.keys())}, extra={set(sd_muon.keys()) - cur_muon_keys}")
+        for name, p, master, buf, _, _, _ in self.muon_entries:
+            ent = sd_muon[name]
+            master.copy_(ent["master"].to(device=master.device, dtype=master.dtype))
+            buf.copy_(ent["buf"].to(device=buf.device, dtype=buf.dtype))
+            p.data.copy_(master.to(p.dtype))
+
+        # 2. Pre-stacked 2D Muon slabs
+        sd_slabs = sd["muon_slabs"]
+        if len(sd_slabs) != len(self.muon_slabs):
+            raise ValueError(f"muon_slabs count mismatch: expected {len(self.muon_slabs)}, got {len(sd_slabs)}")
+        for (ps, sls, M_slab, B_slab, _, wd, shape), keys, ent in zip(self.muon_slabs, self._muon_slab_keys, sd_slabs):
+            ent_keys = [tuple(k) for k in ent["keys"]]
+            if ent_keys != list(keys):
+                raise KeyError(f"muon_slab keys mismatch for shape {shape}: expected {keys[:3]}..., got {ent_keys[:3]}...")
+            if tuple(ent["shape"]) != tuple(shape):
+                raise ValueError(f"muon_slab shape mismatch: {ent['shape']} vs {shape}")
+            M_slab.copy_(ent["M_slab"].to(device=M_slab.device, dtype=M_slab.dtype))
+            B_slab.copy_(ent["B_slab"].to(device=B_slab.device, dtype=B_slab.dtype))
+            for i, (p, sl) in enumerate(zip(ps, sls)):
+                p.data[sl].copy_(M_slab[i].to(p.dtype))
+
+        # 3. AdamW entries
+        sd_aw = sd["adamw_entries"]
+        cur_aw_keys = {e[0] for e in self.adamw_entries}
+        if cur_aw_keys != set(sd_aw.keys()):
+            raise KeyError(f"adamw_entries mismatch: missing={cur_aw_keys - set(sd_aw.keys())}, extra={set(sd_aw.keys()) - cur_aw_keys}")
+        for name, p, master, m, v, _ in self.adamw_entries:
+            ent = sd_aw[name]
+            master.copy_(ent["master"].to(device=master.device, dtype=master.dtype))
+            m.copy_(ent["m"].to(device=m.device, dtype=m.dtype))
+            v.copy_(ent["v"].to(device=v.device, dtype=v.dtype))
+            p.data.copy_(master.to(p.dtype))
+
+        GLOBAL_MX_CACHE.clear()
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# 6b. Exact HuggingFace Unfused Checkpoint Export
+# ──────────────────────────────────────────────────────────────────────────
+@torch.no_grad()
+def export_hf_state_dict(model: nn.Module) -> dict[str, torch.Tensor]:
+    """Export patched or unpatched InfixV1ForCausalLM parameters in exact unfused HF format."""
+    qkv_sizes_map = extract_qkv_sizes_map(model)
+    out: dict[str, torch.Tensor] = {}
+    for name, p in model.named_parameters():
+        t = p.detach().cpu().contiguous()
+        if name.endswith(".qkv_proj.weight") and name in qkv_sizes_map:
+            q_sz, k_sz, v_sz = qkv_sizes_map[name]
+            prefix = name[: -len("qkv_proj.weight")]
+            q, k, v = t.split((q_sz, k_sz, v_sz), dim=0)
+            out[f"{prefix}q_proj.weight"] = q.contiguous()
+            out[f"{prefix}k_proj.weight"] = k.contiguous()
+            out[f"{prefix}v_proj.weight"] = v.contiguous()
+        elif name.endswith(".mlp.gate_up_proj.weight") or name.endswith(".share_expert.gate_up_proj.weight"):
+            prefix = name[: -len("gate_up_proj.weight")]
+            half = t.shape[0] // 2
+            out[f"{prefix}gate_proj.weight"] = t[:half].contiguous()
+            out[f"{prefix}up_proj.weight"] = t[half:].contiguous()
+        elif name.endswith(".moe.gate_up_weight"):
+            prefix = name[: -len("gate_up_weight")]
+            half = t.shape[1] // 2
+            out[f"{prefix}gate_proj.weight"] = t[:, :half, :].contiguous()
+            out[f"{prefix}up_proj.weight"] = t[:, half:, :].contiguous()
+        else:
+            out[name] = t
+    return out
+
+
+@torch.no_grad()
+def save_hf_checkpoint(
+    model: nn.Module,
+    preset: str,
+    out_dir: str | Path,
+    repo_root: str | Path,
+    tokenizer_src: str | Path,
+    extra_meta: Optional[dict] = None,
+) -> Path:
+    """Atomically write a standalone HuggingFace-loadable BF16 checkpoint (safetensors)."""
+    from safetensors.torch import save_file
+    from .presets import build_infix_config_dict
+
+    out_path = Path(out_dir)
+    repo_path = Path(repo_root)
+    tok_path = Path(tokenizer_src)
+    tmp_path = out_path.with_name(out_path.name + ".tmp")
+    old_path = out_path.with_name(out_path.name + ".old")
+    if tmp_path.exists():
+        shutil.rmtree(tmp_path)
+    if old_path.exists():
+        shutil.rmtree(old_path)
+    tmp_path.mkdir(parents=True, exist_ok=True)
+
+    sd = export_hf_state_dict(model)
+    save_file(sd, str(tmp_path / "model.safetensors"), metadata={"format": "pt"})
+    del sd
+
+    cfg_dict = build_infix_config_dict(preset)
+    (tmp_path / "config.json").write_text(json.dumps(cfg_dict, indent=2) + "\n", encoding="utf-8")
+
+    for py_name in ("configuration_infix_v1.py", "modeling_infix_v1.py"):
+        src_py = repo_path / "infix_v1" / py_name
+        if src_py.exists():
+            shutil.copy2(src_py, tmp_path / py_name)
+
+    if tok_path.exists():
+        for fname in ("tokenizer.json", "tokenizer_config.json", "generation_config.json"):
+            src = tok_path / fname
+            dst = tmp_path / fname
+            if src.exists():
+                os.symlink(src, dst)
+
+    if extra_meta is not None:
+        (tmp_path / "training_meta.json").write_text(json.dumps(extra_meta, indent=2) + "\n", encoding="utf-8")
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    if out_path.exists():
+        out_path.rename(old_path)
+    tmp_path.rename(out_path)
+    if old_path.exists():
+        shutil.rmtree(old_path)
+    return out_path
 
 
 def extract_qkv_sizes_map(model: nn.Module) -> dict[str, tuple[int, int, int]]:
