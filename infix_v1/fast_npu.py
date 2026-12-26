@@ -813,6 +813,7 @@ class FastBF16MasterMuon:
         eps: float = 1e-8,
         weight_decay: float = 0.1,
         bf16_buf: bool = False,
+        engram_lr_mult: float = 3.0,
         qkv_sizes_map: Optional[dict[str, tuple[int, int, int]]] = None,
     ) -> None:
         self.lr = float(lr)
@@ -824,6 +825,7 @@ class FastBF16MasterMuon:
         self.eps = float(eps)
         self.weight_decay = float(weight_decay)
         self.bf16_buf = bool(bf16_buf)
+        self.engram_lr_mult = float(engram_lr_mult)
         self.qkv_sizes_map = qkv_sizes_map or {}
         self.step_count = 0
 
@@ -867,7 +869,8 @@ class FastBF16MasterMuon:
             else:
                 m = torch.zeros_like(master)
                 v = torch.zeros_like(master)
-                self.adamw_entries.append((name, p, master, m, v, wd))
+                p_lr_mult = self.engram_lr_mult if ("engram" in name and "table" in name) else 1.0
+                self.adamw_entries.append((name, p, master, m, v, wd, p_lr_mult))
 
         # Build pre-stacked contiguous 3D slabs for all 2D Muon matrices (up to 7.38x faster NS5!)
         for (shape, wd), items in slab_buckets.items():
@@ -991,15 +994,22 @@ class FastBF16MasterMuon:
             src_views = [M_slab[i].to(ps[0].dtype) for i in range(len(ps))]
             torch._foreach_copy_(dst_views, src_views)
 
-        # 2. Vectorized _foreach_ AdamW updates
+        # 2. Vectorized _foreach_ AdamW updates (grouped by per-param lr_mult)
         b1, b2, eps = self.beta1, self.beta2, self.eps
         bc1 = 1.0 - b1 ** self.step_count
         bc2 = 1.0 - b2 ** self.step_count
-        step_size = lr / bc1
         inv_sqrt_bc2 = 1.0 / math.sqrt(bc2)
 
-        aw_active = [e for e in self.adamw_entries if e[1].grad is not None]
-        if aw_active:
+        aw_groups: dict[float, list[tuple]] = {}
+        for e in self.adamw_entries:
+            if e[1].grad is None:
+                continue
+            g_mult = float(e[6]) if len(e) >= 7 else 1.0
+            aw_groups.setdefault(g_mult, []).append(e)
+
+        for g_lr_mult, aw_active in aw_groups.items():
+            eff_lr = lr * g_lr_mult
+            step_size = eff_lr / bc1
             gs = [e[1].grad.float() for e in aw_active]
             masters = [e[2] for e in aw_active]
             ms = [e[3] for e in aw_active]
@@ -1007,7 +1017,7 @@ class FastBF16MasterMuon:
             wds = [e[5] for e in aw_active]
             wd_masters = [m for m, w in zip(masters, wds) if w != 0.0]
             if wd_masters:
-                torch._foreach_mul_(wd_masters, 1.0 - lr * self.weight_decay)
+                torch._foreach_mul_(wd_masters, 1.0 - eff_lr * self.weight_decay)
             torch._foreach_mul_(ms, b1)
             torch._foreach_add_(ms, gs, alpha=1.0 - b1)
             torch._foreach_mul_(vs, b2)
@@ -1021,6 +1031,141 @@ class FastBF16MasterMuon:
                 p.data.copy_(m_val.to(p.dtype))
 
         GLOBAL_MX_CACHE.clear()
+
+    def param_group_summary(self) -> dict:
+        muon_3d = sum(p.numel() for _, p, _, _, _, _, _ in self.muon_entries)
+        muon_2d = sum(M_slab.numel() for _, _, M_slab, _, _, _, _ in self.muon_slabs)
+        aw_std = sum(e[1].numel() for e in self.adamw_entries if float(e[6]) == 1.0)
+        aw_eng = sum(e[1].numel() for e in self.adamw_entries if float(e[6]) != 1.0)
+        return {
+            "optimizer": "fast_bf16_master_muon",
+            "muon_3d_params": int(muon_3d),
+            "muon_2d_slab_params": int(muon_2d),
+            "muon_total_params": int(muon_3d + muon_2d),
+            "adamw_std_params": int(aw_std),
+            "adamw_engram_table_params": int(aw_eng),
+            "adamw_total_params": int(aw_std + aw_eng),
+            "engram_lr_mult": self.engram_lr_mult,
+            "engram_table_names": [e[0] for e in self.adamw_entries if "engram" in e[0] and "table" in e[0]],
+            "bf16_buf": self.bf16_buf,
+        }
+
+    @torch.no_grad()
+    def expand_param_dim0(
+        self,
+        name: str,
+        new_param: nn.Parameter,
+        src_indices: torch.Tensor,
+    ) -> None:
+        for idx, (ename, old_p, old_master, old_buf, wd, kind, extra) in enumerate(self.muon_entries):
+            if ename == name:
+                old_n = old_p.shape[0]
+                add_n = src_indices.shape[0]
+                new_shape = (old_n + add_n, *old_p.shape[1:])
+                new_master = new_param.detach().float().clone()
+                new_master[:old_n].copy_(old_master)
+                new_buf = torch.zeros(new_shape, dtype=old_buf.dtype, device=old_buf.device)
+                new_buf[:old_n].copy_(old_buf)
+                self.muon_entries[idx] = (name, new_param, new_master, new_buf, wd, kind, extra)
+                for a_i, ap in enumerate(self.all_params):
+                    if ap is old_p:
+                        self.all_params[a_i] = new_param
+                        break
+                return
+
+        for idx, ent in enumerate(self.adamw_entries):
+            ename, old_p, old_master, old_m, old_v, wd, p_lr_mult = ent
+            if ename == name:
+                old_n = old_p.shape[0]
+                add_n = src_indices.shape[0]
+                new_shape = (old_n + add_n, *old_p.shape[1:])
+                new_master = new_param.detach().float().clone()
+                new_master[:old_n].copy_(old_master)
+                new_m = torch.zeros(new_shape, dtype=old_m.dtype, device=old_m.device)
+                new_m[:old_n].copy_(old_m)
+                new_v = torch.empty(new_shape, dtype=old_v.dtype, device=old_v.device)
+                new_v[:old_n].copy_(old_v)
+                new_v[old_n:].copy_(old_v.index_select(0, src_indices))
+                self.adamw_entries[idx] = (name, new_param, new_master, new_m, new_v, wd, p_lr_mult)
+                for a_i, ap in enumerate(self.all_params):
+                    if ap is old_p:
+                        self.all_params[a_i] = new_param
+                        break
+                return
+
+        raise KeyError(f"Parameter {name!r} not found in FastBF16MasterMuon")
+
+    @torch.no_grad()
+    def export_growth_state(self) -> dict:
+        out: dict = {
+            "muon_entries": {},
+            "muon_slabs": {},
+            "adamw_entries": {},
+        }
+        for name, _, master, buf, _, _, _ in self.muon_entries:
+            out["muon_entries"][name] = ("muon", master.detach().clone(), buf.detach().clone())
+        for (_, _, M_slab, B_slab, _, _, _), keys in zip(self.muon_slabs, self._muon_slab_keys):
+            for i, key in enumerate(keys):
+                out["muon_slabs"][key] = ("muon_slice", M_slab[i].detach().clone(), B_slab[i].detach().clone())
+        for name, _, master, m, v, _, _ in self.adamw_entries:
+            out["adamw_entries"][name] = ("adamw", master.detach().clone(), m.detach().clone(), v.detach().clone())
+        return out
+
+    @torch.no_grad()
+    def clone_from_growth_state(
+        self,
+        named_params,
+        migrated_state: dict,
+        step_count: int,
+        qkv_sizes_map: Optional[dict[str, tuple[int, int, int]]] = None,
+    ) -> "FastBF16MasterMuon":
+        new_opt = FastBF16MasterMuon(
+            named_params,
+            lr=self.lr,
+            momentum=self.momentum,
+            ns_steps=self.ns_steps,
+            nesterov=self.nesterov,
+            lr_mult=self.lr_mult,
+            betas=(self.beta1, self.beta2),
+            eps=self.eps,
+            weight_decay=self.weight_decay,
+            bf16_buf=self.bf16_buf,
+            engram_lr_mult=self.engram_lr_mult,
+            qkv_sizes_map=qkv_sizes_map,
+        )
+        new_opt.step_count = int(step_count)
+
+        mig_m = migrated_state["muon_entries"]
+        for name, p, master, buf, _, _, _ in new_opt.muon_entries:
+            if name not in mig_m:
+                raise KeyError(f"Missing migrated muon_entry {name!r}")
+            _, src_master, src_buf = mig_m[name]
+            master.copy_(src_master.to(device=master.device, dtype=master.dtype))
+            buf.copy_(src_buf.to(device=buf.device, dtype=buf.dtype))
+            p.data.copy_(master.to(p.dtype))
+
+        mig_s = migrated_state["muon_slabs"]
+        for (ps, sls, M_slab, B_slab, _, _, _), keys in zip(new_opt.muon_slabs, new_opt._muon_slab_keys):
+            for i, key in enumerate(keys):
+                if key not in mig_s:
+                    raise KeyError(f"Missing migrated muon_slab slice {key!r}")
+                _, src_master, src_buf = mig_s[key]
+                M_slab[i].copy_(src_master.to(device=M_slab.device, dtype=M_slab.dtype))
+                B_slab[i].copy_(src_buf.to(device=B_slab.device, dtype=B_slab.dtype))
+                ps[i].data[sls[i]].copy_(M_slab[i].to(ps[i].dtype))
+
+        mig_a = migrated_state["adamw_entries"]
+        for name, p, master, m, v, _, _ in new_opt.adamw_entries:
+            if name not in mig_a:
+                raise KeyError(f"Missing migrated adamw_entry {name!r}")
+            _, src_master, src_m, src_v = mig_a[name]
+            master.copy_(src_master.to(device=master.device, dtype=master.dtype))
+            m.copy_(src_m.to(device=m.device, dtype=m.dtype))
+            v.copy_(src_v.to(device=v.device, dtype=v.dtype))
+            p.data.copy_(master.to(p.dtype))
+
+        GLOBAL_MX_CACHE.clear()
+        return new_opt
 
     @torch.no_grad()
     def state_dict(self) -> dict:
@@ -1049,7 +1194,7 @@ class FastBF16MasterMuon:
                     "m": m.detach().cpu().clone(),
                     "v": v.detach().cpu().clone(),
                 }
-                for name, _, master, m, v, _ in self.adamw_entries
+                for name, _, master, m, v, _, _ in self.adamw_entries
             },
         }
 
@@ -1088,7 +1233,7 @@ class FastBF16MasterMuon:
         cur_aw_keys = {e[0] for e in self.adamw_entries}
         if cur_aw_keys != set(sd_aw.keys()):
             raise KeyError(f"adamw_entries mismatch: missing={cur_aw_keys - set(sd_aw.keys())}, extra={set(sd_aw.keys()) - cur_aw_keys}")
-        for name, p, master, m, v, _ in self.adamw_entries:
+        for name, p, master, m, v, _, _ in self.adamw_entries:
             ent = sd_aw[name]
             master.copy_(ent["master"].to(device=master.device, dtype=master.dtype))
             m.copy_(ent["m"].to(device=m.device, dtype=m.dtype))

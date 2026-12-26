@@ -20,11 +20,25 @@ def is_muon_param(name: str, param: torch.Tensor) -> bool:
         return False
     if "embed_tokens" in name or "lm_head" in name or name.endswith(".moe.gate.weight"):
         return False
+    if ".mhc_" in name:
+        return False
+    if "engram" in name and ("table" in name or "conv" in name or "norm" in name):
+        return False
+    if "loop_" in name:
+        return False
     return True
 
 
 def _no_weight_decay(name: str, param: torch.Tensor) -> bool:
-    return param.ndim < 2 or "norm" in name or "softmax_offset" in name or "bias" in name
+    if param.ndim < 2 or "norm" in name or "softmax_offset" in name or "bias" in name:
+        return True
+    if ".mhc_" in name and ("alpha" in name or "b_" in name):
+        return True
+    if "engram" in name and "table" in name:
+        return True
+    if "loop_" in name:
+        return True
+    return False
 
 
 @torch.no_grad()

@@ -1,0 +1,131 @@
+{
+  "arm_name": "arm3_engram",
+  "preset": "s10",
+  "arch_config": {
+    "use_mhc": false,
+    "mhc_n": 4,
+    "mhc_sinkhorn_iters": 10,
+    "mhc_alpha_init": 0.01,
+    "use_engram": true,
+    "engram_layers": [
+      1,
+      5
+    ],
+    "engram_heads_2g": 4,
+    "engram_heads_3g": 4,
+    "engram_head_dim": 64,
+    "engram_prime_2g": [
+      32771,
+      32779,
+      32783,
+      32789
+    ],
+    "engram_prime_3g": [
+      65537,
+      65539,
+      65543,
+      65551
+    ],
+    "engram_conv_kernel": 4,
+    "engram_lr_mult": 3.0,
+    "engram_use_canon": true,
+    "loop_mode": "none",
+    "loop_repeats": 1,
+    "loop_max_repeats": 2,
+    "loop_core_start": 1,
+    "loop_core_end": 5
+  },
+  "use_infigrow": false,
+  "stages": [
+    {
+      "stage_id": 1,
+      "num_layers": 10,
+      "n_routed": 64,
+      "top_k": 4,
+      "loop_r": 1,
+      "n_act": 59848860,
+      "steps": 7477,
+      "start_step": 1,
+      "end_step": 7477,
+      "rw_len": 0,
+      "rw_frac": 0.0
+    }
+  ],
+  "growth_events": [],
+  "optimizer_summary": {
+    "optimizer": "fast_bf16_master_muon",
+    "muon_3d_params": 339738624,
+    "muon_2d_slab_params": 38141952,
+    "muon_total_params": 377880576,
+    "adamw_std_params": 199046748,
+    "adamw_engram_table_params": 50341376,
+    "adamw_total_params": 249388124,
+    "engram_lr_mult": 3.0,
+    "engram_table_names": [
+      "model.engram_modules.1.table.weight",
+      "model.engram_modules.5.table.weight"
+    ],
+    "bf16_buf": true
+  },
+  "param_stats_init": {
+    "total_params": 627269276,
+    "unique_non_embed": 428695196,
+    "active_non_embed": 59848860,
+    "effective_layers": 10,
+    "physical_layers": 10,
+    "loop_repeats": 1,
+    "mhc_params": 0,
+    "engram_table_params": 50341376,
+    "engram_active_params": 1583616,
+    "loop_params": 0,
+    "embed_tokens": 99287040,
+    "lm_head": 99287040
+  },
+  "param_stats_final": {
+    "total_params": 627269276,
+    "unique_non_embed": 428695196,
+    "active_non_embed": 59848860,
+    "effective_layers": 10,
+    "physical_layers": 10,
+    "loop_repeats": 1,
+    "mhc_params": 0,
+    "engram_table_params": 50341376,
+    "engram_active_params": 1583616,
+    "loop_params": 0,
+    "embed_tokens": 99287040,
+    "lm_head": 99287040
+  },
+  "n_act_baseline": 58265244,
+  "total_steps": 7477,
+  "tokens_seen": 490012672,
+  "active_flops": 1.7596019882852352e+17,
+  "c_target_flops": 1.7595514509852672e+17,
+  "flop_ratio_to_target": 1.0000287216949182,
+  "wall_train_s": 10312.97463560151,
+  "wall_total_s": 10409.913866077084,
+  "die_hours": 2.891642740576968,
+  "card_hours_dual_die_equiv": 1.445821370288484,
+  "avg_tok_per_s": 47514.193461547264,
+  "peak_hbm_gb": 27.00697612762451,
+  "final_eval": {
+    "type": "eval",
+    "arm": "arm3_engram",
+    "tag": "final",
+    "stage": 1,
+    "step": 7477,
+    "tokens_seen": 490012672,
+    "active_flops": 1.7596019882852352e+17,
+    "flop_frac": 1.0,
+    "val_web": 3.560302734375,
+    "val_knowledge": 3.5107421875,
+    "val_math": 2.613037109375,
+    "val_loss": 3.22802734375,
+    "val_ppl": 25.229838051597923,
+    "best_val_loss": 3.22802734375,
+    "wall_train_s": 10312.97463560151,
+    "eval_s": 14.873285477049649,
+    "timestamp": "2026-12-26T00:12:17Z"
+  },
+  "best_val_loss": 3.22802734375,
+  "completed_at": "2026-12-26T00:12:31Z"
+}

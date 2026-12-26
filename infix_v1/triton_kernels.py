@@ -317,7 +317,7 @@ class TritonClampedSwiGLU(torch.autograd.Function):
         half_d = orig[-1] // 2
         n_rows = gu.numel() // (2 * half_d)
         y = torch.empty((*orig[:-1], half_d), dtype=gu.dtype, device=gu.device)
-        BLOCK_D = min(512, triton.next_power_of_2(half_d))
+        BLOCK_D = min(128, triton.next_power_of_2(half_d))
         BLOCK_R = 16
         grid = (triton.cdiv(n_rows, BLOCK_R), triton.cdiv(half_d, BLOCK_D))
         _clamped_swiglu_fwd_kernel[grid](gu, y, n_rows, half_d, float(limit), BLOCK_R=BLOCK_R, BLOCK_D=BLOCK_D)
@@ -334,7 +334,7 @@ class TritonClampedSwiGLU(torch.autograd.Function):
         dgu = torch.empty_like(gu)
         half_d = ctx.half_d
         n_rows = ctx.n_rows
-        BLOCK_D = min(512, triton.next_power_of_2(half_d))
+        BLOCK_D = min(128, triton.next_power_of_2(half_d))
         BLOCK_R = 16
         grid = (triton.cdiv(n_rows, BLOCK_R), triton.cdiv(half_d, BLOCK_D))
         _clamped_swiglu_bwd_kernel[grid](dy, gu, dgu, n_rows, half_d, ctx.limit, BLOCK_R=BLOCK_R, BLOCK_D=BLOCK_D)
