@@ -1,0 +1,61 @@
+{
+  "mode": "unit",
+  "device_name": "Ascend910_9362",
+  "dims": {
+    "B": 4,
+    "S": 2048,
+    "C": 1536,
+    "D": 6144
+  },
+  "kernels": {
+    "mhc_sinkhorn": {
+      "ok": false,
+      "error": "bishengir-compile hung >465s on _mhc_sinkhorn_bwd_kernel (triton 3.2.0, Ascend910_9362)"
+    },
+    "mhc_mixin": {
+      "ok": true,
+      "details": {
+        "cos_y": 0.9999963641166687,
+        "cos_dx": 1.0,
+        "cos_dhp": 0.9999969005584717
+      },
+      "eager_ms": 1.457,
+      "triton_ms": 6.701,
+      "speedup": 0.217
+    },
+    "mhc_mixout": {
+      "ok": true,
+      "details": {
+        "cos_y": 0.9999959468841553,
+        "cos_dx": 0.9999998807907104,
+        "cos_dy": 0.9999964237213135,
+        "cos_dhr": 1.0,
+        "cos_dho": 0.9999966621398926
+      },
+      "eager_ms": 3.496,
+      "triton_ms": 12.59,
+      "speedup": 0.278
+    },
+    "mhc_deferred_rms": {
+      "ok": true,
+      "details": {
+        "cos_p": 0.9999943971633911,
+        "cos_dx": 0.9999940395355225,
+        "cos_dw": 0.9999957084655762
+      },
+      "eager_ms": 6.403,
+      "triton_ms": 1.834,
+      "speedup": 3.491
+    }
+  },
+  "recommended_fast_flags": {
+    "fast_engram": true,
+    "fast_engram_bf16_gate": true,
+    "fast_engram_mxfp8": false,
+    "fast_mhc_sinkhorn": false,
+    "fast_mhc_mixin": false,
+    "fast_mhc_mixout": false,
+    "fast_mhc_deferred_rms": true
+  },
+  "timestamp": "2026-12-28T03:24:40Z"
+}

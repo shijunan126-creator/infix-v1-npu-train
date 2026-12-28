@@ -1,0 +1,219 @@
+{
+  "mode": "ddp_a3",
+  "world_size": 2,
+  "device_name": "Ascend910_9362",
+  "data_source": "real_shards",
+  "mbs": 4,
+  "ga": 8,
+  "global_tok_per_step": 131072,
+  "fast_flags": {
+    "fast_engram": true,
+    "fast_engram_bf16_gate": true,
+    "fast_engram_mxfp8": false,
+    "fast_mhc_sinkhorn": false,
+    "fast_mhc_mixin": false,
+    "fast_mhc_mixout": false,
+    "fast_mhc_deferred_rms": true
+  },
+  "param_stats_s3": {
+    "total_params": 1307245180,
+    "unique_non_embed": 910097020,
+    "active_non_embed": 151966844,
+    "effective_layers": 6,
+    "physical_layers": 6,
+    "loop_repeats": 1,
+    "mhc_params": 1769796,
+    "attnres_params": 0,
+    "canon_params": 73728,
+    "vres_params": 12,
+    "mtp_params": 0,
+    "engram_table_params": 50341376,
+    "engram_active_params": 7885824,
+    "loop_params": 0,
+    "embed_tokens": 198574080,
+    "lm_head": 198574080
+  },
+  "stage_perf": {
+    "S1": {
+      "steps": 6,
+      "wall_s": 22.274,
+      "global_tok_per_s": 35306.4,
+      "per_die_tok_per_s": 17653.2
+    },
+    "S2": {
+      "steps": 6,
+      "wall_s": 19.085,
+      "global_tok_per_s": 41206.6,
+      "per_die_tok_per_s": 20603.3
+    },
+    "S3": {
+      "steps": 6,
+      "wall_s": 20.368,
+      "global_tok_per_s": 38611.2,
+      "per_die_tok_per_s": 19305.6
+    }
+  },
+  "sync_checks": {
+    "post_S1": {
+      "max_param_diff": 0.0,
+      "rank_sums": [
+        40722.51953125,
+        40722.51953125
+      ],
+      "rank_abs_sums": [
+        4538592.0,
+        4538592.0
+      ]
+    },
+    "post_S2": {
+      "max_param_diff": 0.0,
+      "rank_sums": [
+        49107.58984375,
+        49107.58984375
+      ],
+      "rank_abs_sums": [
+        4624285.0,
+        4624285.0
+      ]
+    },
+    "immediately_post_G2": {
+      "max_param_diff": 0.0,
+      "rank_sums": [
+        48993.88671875,
+        48993.88671875
+      ],
+      "rank_abs_sums": [
+        6440507.0,
+        6440507.0
+      ]
+    },
+    "post_S3": {
+      "max_param_diff": 0.0,
+      "rank_sums": [
+        55416.85546875,
+        55416.85546875
+      ],
+      "rank_abs_sums": [
+        6547720.5,
+        6547720.5
+      ]
+    }
+  },
+  "sync_ok": true,
+  "max_sync_err": 0.0,
+  "peak_hbm_gb_max_rank": 28.39,
+  "s3_ckpt_size_gb": 2.439,
+  "s3_save_s": 3.67,
+  "s3_manifest_num_keys": 199,
+  "loss_trace": [
+    {
+      "step": 1,
+      "stage": "S1",
+      "loss": 11.79297,
+      "grad_norm": 5.787
+    },
+    {
+      "step": 2,
+      "stage": "S1",
+      "loss": 11.39844,
+      "grad_norm": 8.3727
+    },
+    {
+      "step": 3,
+      "stage": "S1",
+      "loss": 10.85938,
+      "grad_norm": 6.7621
+    },
+    {
+      "step": 4,
+      "stage": "S1",
+      "loss": 10.37891,
+      "grad_norm": 5.6588
+    },
+    {
+      "step": 5,
+      "stage": "S1",
+      "loss": 9.93359,
+      "grad_norm": 5.2751
+    },
+    {
+      "step": 6,
+      "stage": "S1",
+      "loss": 9.51953,
+      "grad_norm": 4.9994
+    },
+    {
+      "step": 7,
+      "stage": "S2",
+      "loss": 9.17578,
+      "grad_norm": 4.5082
+    },
+    {
+      "step": 8,
+      "stage": "S2",
+      "loss": 8.85938,
+      "grad_norm": 3.9427
+    },
+    {
+      "step": 9,
+      "stage": "S2",
+      "loss": 8.66016,
+      "grad_norm": 3.5943
+    },
+    {
+      "step": 10,
+      "stage": "S2",
+      "loss": 8.46484,
+      "grad_norm": 3.2065
+    },
+    {
+      "step": 11,
+      "stage": "S2",
+      "loss": 8.20312,
+      "grad_norm": 2.8651
+    },
+    {
+      "step": 12,
+      "stage": "S2",
+      "loss": 7.98242,
+      "grad_norm": 2.4998
+    },
+    {
+      "step": 13,
+      "stage": "S3",
+      "loss": 7.90039,
+      "grad_norm": 2.1381
+    },
+    {
+      "step": 14,
+      "stage": "S3",
+      "loss": 7.82422,
+      "grad_norm": 1.6638
+    },
+    {
+      "step": 15,
+      "stage": "S3",
+      "loss": 7.67773,
+      "grad_norm": 1.9507
+    },
+    {
+      "step": 16,
+      "stage": "S3",
+      "loss": 7.65234,
+      "grad_norm": 3.5457
+    },
+    {
+      "step": 17,
+      "stage": "S3",
+      "loss": 7.67578,
+      "grad_norm": 11.0364
+    },
+    {
+      "step": 18,
+      "stage": "S3",
+      "loss": 7.75781,
+      "grad_norm": 5.2676
+    }
+  ],
+  "timestamp": "2026-12-28T03:38:03Z"
+}

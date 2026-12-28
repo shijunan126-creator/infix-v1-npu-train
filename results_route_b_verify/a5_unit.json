@@ -1,0 +1,89 @@
+{
+  "mode": "unit",
+  "device_name": "Ascend950PR_9579",
+  "dims": {
+    "B": 4,
+    "S": 2048,
+    "C": 1536,
+    "D": 6144
+  },
+  "kernels": {
+    "mhc_sinkhorn": {
+      "ok": false,
+      "details": {
+        "init": {
+          "cos_hp": 0.9999998807907104,
+          "cos_ho": 1.0,
+          "cos_hr": 0.9999994039535522,
+          "cos_dp": 1.0,
+          "cos_dbp": 0.9999998807907104,
+          "cos_dbo": 1.0000001192092896,
+          "cos_dbr": 0.9999964237213135,
+          "dap_rel": 0.0,
+          "dao_rel": 7.96685881709891e-08,
+          "dar_rel": 2.236410182376858e-06
+        },
+        "sharp": {
+          "cos_hp": 0.9999998807907104,
+          "cos_ho": 1.0,
+          "cos_hr": 0.9999998807907104,
+          "cos_dp": 1.0,
+          "cos_dbp": 0.9999998807907104,
+          "cos_dbo": 1.0000001192092896,
+          "cos_dbr": 0.9999820590019226,
+          "dap_rel": 0.0,
+          "dao_rel": 7.96685881709891e-08,
+          "dar_rel": 0.0005367320263758302
+        }
+      },
+      "eager_ms": 2.028,
+      "triton_ms": 0.482,
+      "speedup": 4.207
+    },
+    "mhc_mixin": {
+      "ok": true,
+      "details": {
+        "cos_y": 0.9999964237213135,
+        "cos_dx": 1.0,
+        "cos_dhp": 0.9999967813491821
+      },
+      "eager_ms": 0.884,
+      "triton_ms": 0.297,
+      "speedup": 2.975
+    },
+    "mhc_mixout": {
+      "ok": true,
+      "details": {
+        "cos_y": 0.9999960660934448,
+        "cos_dx": 1.0000001192092896,
+        "cos_dy": 0.9999964237213135,
+        "cos_dhr": 1.0,
+        "cos_dho": 0.9999968409538269
+      },
+      "eager_ms": 1.245,
+      "triton_ms": 0.804,
+      "speedup": 1.549
+    },
+    "mhc_deferred_rms": {
+      "ok": true,
+      "details": {
+        "cos_p": 0.9999942779541016,
+        "cos_dx": 0.9999939203262329,
+        "cos_dw": 0.9999955892562866
+      },
+      "eager_ms": 4.5,
+      "triton_ms": 0.535,
+      "speedup": 8.418
+    }
+  },
+  "recommended_fast_flags": {
+    "fast_engram": true,
+    "fast_engram_bf16_gate": true,
+    "fast_engram_mxfp8": false,
+    "fast_mhc_sinkhorn": false,
+    "fast_mhc_mixin": true,
+    "fast_mhc_mixout": true,
+    "fast_mhc_deferred_rms": true
+  },
+  "timestamp": "2026-12-28T03:48:32Z"
+}
