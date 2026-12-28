@@ -1,0 +1,288 @@
+{
+  "arms": [
+    {
+      "name": "eager_bf16",
+      "fast_grand_max": false,
+      "use_mxfp8_hid": false,
+      "steps": 100,
+      "tokens": 13107200,
+      "avg_tps": 40616.5,
+      "peak_hbm_gb": 46.17,
+      "wall_s": 322.71,
+      "evals": [
+        {
+          "step": 0,
+          "tokens": 0,
+          "web": 11.755859375,
+          "knowledge": 11.759765625,
+          "math": 11.7578125,
+          "composite": 11.7578125,
+          "ppl": 127747.69949028871
+        },
+        {
+          "step": 50,
+          "tokens": 6553600,
+          "web": 7.0009765625,
+          "knowledge": 7.0458984375,
+          "math": 6.6591796875,
+          "composite": 6.902018229166667,
+          "ppl": 994.2793756286139
+        },
+        {
+          "step": 100,
+          "tokens": 13107200,
+          "web": 6.1005859375,
+          "knowledge": 6.0244140625,
+          "math": 5.5576171875,
+          "composite": 5.894205729166667,
+          "ppl": 362.92845790024717
+        }
+      ],
+      "train_pts": [
+        {
+          "step": 25,
+          "loss": 7.91796875,
+          "lse_rms": 10.467066184606587,
+          "grad_norm": 2.6780989170074463,
+          "tps": 40037.7,
+          "mhc_diag_mean": 0.9477427512407303,
+          "mhc_sk_err_max": 0.006937801837921143,
+          "attn_gate_mean": 0.49175881445407865,
+          "vres_lam_mean": 0.09945302829146385,
+          "engram_gate_mean": 0.5723509192466736,
+          "engram_gate_std": 0.08497751131653786
+        },
+        {
+          "step": 50,
+          "loss": 6.96484375,
+          "lse_rms": 10.575124648246724,
+          "grad_norm": 1.8056912422180176,
+          "tps": 40795.5,
+          "mhc_diag_mean": 0.9479475826025009,
+          "mhc_sk_err_max": 0.013210058212280273,
+          "attn_gate_mean": 0.248311410844326,
+          "vres_lam_mean": 0.09984343778342009,
+          "engram_gate_mean": 0.7113407254219055,
+          "engram_gate_std": 0.15712617337703705
+        },
+        {
+          "step": 75,
+          "loss": 6.453125,
+          "lse_rms": 10.740195436436558,
+          "grad_norm": 1.8792921304702759,
+          "tps": 40844.7,
+          "mhc_diag_mean": 0.9484876006841659,
+          "mhc_sk_err_max": 0.018508553504943848,
+          "attn_gate_mean": 0.1932727500796318,
+          "vres_lam_mean": 0.10001950059086084,
+          "engram_gate_mean": 0.771242082118988,
+          "engram_gate_std": 0.16699427366256714
+        },
+        {
+          "step": 100,
+          "loss": 5.921875,
+          "lse_rms": 11.031937340700777,
+          "grad_norm": 1.672721266746521,
+          "tps": 40799.2,
+          "mhc_diag_mean": 0.9490640848875046,
+          "mhc_sk_err_max": 0.02184683084487915,
+          "attn_gate_mean": 0.18041689023375512,
+          "vres_lam_mean": 0.10012968815863132,
+          "engram_gate_mean": 0.7692660093307495,
+          "engram_gate_std": 0.2047484591603279
+        }
+      ]
+    },
+    {
+      "name": "opt_bf16",
+      "fast_grand_max": true,
+      "use_mxfp8_hid": false,
+      "steps": 100,
+      "tokens": 13107200,
+      "avg_tps": 52948.3,
+      "peak_hbm_gb": 44.45,
+      "wall_s": 247.55,
+      "evals": [
+        {
+          "step": 0,
+          "tokens": 0,
+          "web": 11.755859375,
+          "knowledge": 11.759765625,
+          "math": 11.7578125,
+          "composite": 11.7578125,
+          "ppl": 127747.69949028871
+        },
+        {
+          "step": 50,
+          "tokens": 6553600,
+          "web": 6.95703125,
+          "knowledge": 7.017578125,
+          "math": 6.6044921875,
+          "composite": 6.859700520833333,
+          "ppl": 953.0815966647001
+        },
+        {
+          "step": 100,
+          "tokens": 13107200,
+          "web": 6.08203125,
+          "knowledge": 6.0068359375,
+          "math": 5.521484375,
+          "composite": 5.8701171875,
+          "ppl": 354.29049625267027
+        }
+      ],
+      "train_pts": [
+        {
+          "step": 25,
+          "loss": 7.88671875,
+          "lse_rms": 10.411855261969615,
+          "grad_norm": 2.0993881225585938,
+          "tps": 53283.0,
+          "mhc_diag_mean": 0.9486574947834014,
+          "mhc_sk_err_max": 0.0087890625,
+          "attn_gate_mean": 0.4916709095239639,
+          "vres_lam_mean": 0.09945766068994999,
+          "engram_gate_mean": 0.568359375,
+          "engram_gate_std": 0.083251953125
+        },
+        {
+          "step": 50,
+          "loss": 6.90625,
+          "lse_rms": 10.560647925543737,
+          "grad_norm": 1.4113110303878784,
+          "tps": 53259.9,
+          "mhc_diag_mean": 0.9485461324453354,
+          "mhc_sk_err_max": 0.015380859375,
+          "attn_gate_mean": 0.24342375695705415,
+          "vres_lam_mean": 0.09984952304512262,
+          "engram_gate_mean": 0.720703125,
+          "engram_gate_std": 0.1611328125
+        },
+        {
+          "step": 75,
+          "loss": 6.46875,
+          "lse_rms": 10.790173251729447,
+          "grad_norm": 2.5232434272766113,
+          "tps": 52651.7,
+          "mhc_diag_mean": 0.9488233923912048,
+          "mhc_sk_err_max": 0.02105712890625,
+          "attn_gate_mean": 0.18576666861772537,
+          "vres_lam_mean": 0.10002037603408098,
+          "engram_gate_mean": 0.798828125,
+          "engram_gate_std": 0.16845703125
+        },
+        {
+          "step": 100,
+          "loss": 5.7890625,
+          "lse_rms": 11.031780739409042,
+          "grad_norm": 1.3457090854644775,
+          "tps": 52606.6,
+          "mhc_diag_mean": 0.9492201387882233,
+          "mhc_sk_err_max": 0.02398681640625,
+          "attn_gate_mean": 0.1802869126200676,
+          "vres_lam_mean": 0.10013540275394917,
+          "engram_gate_mean": 0.78125,
+          "engram_gate_std": 0.2041015625
+        }
+      ]
+    },
+    {
+      "name": "opt_mxfp8_hid",
+      "fast_grand_max": true,
+      "use_mxfp8_hid": true,
+      "steps": 100,
+      "tokens": 13107200,
+      "avg_tps": 54199.7,
+      "peak_hbm_gb": 44.19,
+      "wall_s": 241.83,
+      "evals": [
+        {
+          "step": 0,
+          "tokens": 0,
+          "web": 11.755859375,
+          "knowledge": 11.759765625,
+          "math": 11.7578125,
+          "composite": 11.7578125,
+          "ppl": 127747.69949028871
+        },
+        {
+          "step": 50,
+          "tokens": 6553600,
+          "web": 6.9638671875,
+          "knowledge": 7.0244140625,
+          "math": 6.6220703125,
+          "composite": 6.8701171875,
+          "ppl": 963.061417959371
+        },
+        {
+          "step": 100,
+          "tokens": 13107200,
+          "web": 6.0703125,
+          "knowledge": 5.98828125,
+          "math": 5.5078125,
+          "composite": 5.85546875,
+          "ppl": 349.1385203839046
+        }
+      ],
+      "train_pts": [
+        {
+          "step": 25,
+          "loss": 7.88671875,
+          "lse_rms": 10.410644509064246,
+          "grad_norm": 2.1004300117492676,
+          "tps": 54456.6,
+          "mhc_diag_mean": 0.948622715473175,
+          "mhc_sk_err_max": 0.0089111328125,
+          "attn_gate_mean": 0.4996728241443634,
+          "vres_lam_mean": 0.09945568442344666,
+          "engram_gate_mean": 0.568359375,
+          "engram_gate_std": 0.082275390625
+        },
+        {
+          "step": 50,
+          "loss": 6.91796875,
+          "lse_rms": 10.562408452511937,
+          "grad_norm": 1.3812817335128784,
+          "tps": 54424.4,
+          "mhc_diag_mean": 0.9483787417411804,
+          "mhc_sk_err_max": 0.01513671875,
+          "attn_gate_mean": 0.24573542326688766,
+          "vres_lam_mean": 0.0998408030718565,
+          "engram_gate_mean": 0.71875,
+          "engram_gate_std": 0.16162109375
+        },
+        {
+          "step": 75,
+          "loss": 6.4609375,
+          "lse_rms": 10.838859100984932,
+          "grad_norm": 2.2129902839660645,
+          "tps": 53939.8,
+          "mhc_diag_mean": 0.9486308246850967,
+          "mhc_sk_err_max": 0.0196533203125,
+          "attn_gate_mean": 0.18921886160969734,
+          "vres_lam_mean": 0.1000051274895668,
+          "engram_gate_mean": 0.794921875,
+          "engram_gate_std": 0.171875
+        },
+        {
+          "step": 100,
+          "loss": 5.76953125,
+          "lse_rms": 11.027847249491597,
+          "grad_norm": 1.2539042234420776,
+          "tps": 53982.4,
+          "mhc_diag_mean": 0.9490762382745743,
+          "mhc_sk_err_max": 0.02288818359375,
+          "attn_gate_mean": 0.18375590890645982,
+          "vres_lam_mean": 0.10011476371437311,
+          "engram_gate_mean": 0.77734375,
+          "engram_gate_std": 0.2060546875
+        }
+      ]
+    }
+  ],
+  "summary": {
+    "delta_opt_bf16_vs_eager_bf16": -0.02409,
+    "delta_opt_mxfp8_vs_opt_bf16": -0.01465,
+    "delta_opt_mxfp8_vs_eager_bf16": -0.03874
+  }
+}

@@ -1074,9 +1074,14 @@ class FastBF16MasterMuon:
             torch._foreach_mul_(denoms, inv_sqrt_bc2)
             torch._foreach_add_(denoms, eps)
             torch._foreach_addcdiv_(masters, ms, denoms, value=-step_size)
+            by_dt: dict[torch.dtype, tuple[list[torch.Tensor], list[torch.Tensor]]] = {}
             for e, m_val in zip(aw_active, masters):
                 p = e[1]
-                p.data.copy_(m_val.to(p.dtype))
+                pair = by_dt.setdefault(p.dtype, ([], []))
+                pair[0].append(p.data)
+                pair[1].append(m_val.to(p.dtype) if p.dtype != m_val.dtype else m_val)
+            for dsts, srcs in by_dt.values():
+                torch._foreach_copy_(dsts, srcs)
 
         GLOBAL_MX_CACHE.clear()
 

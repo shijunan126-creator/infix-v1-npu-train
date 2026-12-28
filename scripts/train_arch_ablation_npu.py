@@ -213,6 +213,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--use-value-res", action="store_true")
     p.add_argument("--use-mtp", action="store_true")
     p.add_argument("--mtp-loss-weight", type=float, default=0.3)
+    p.add_argument("--fast-grand-max", action="store_true", help="Enable verified Ascend 950PR fused grand_max kernels")
+    p.add_argument("--use-mxfp8-hid", action="store_true", help="Enable MXFP8 on hidden linears (BF16 lm_head)")
 
     # Eval / logging
     p.add_argument("--eval-batches", type=int, default=64)
@@ -271,6 +273,13 @@ def main() -> None:
         use_value_res=bool(args.use_value_res),
         use_mtp=bool(args.use_mtp),
         mtp_loss_weight=float(args.mtp_loss_weight),
+        fast_engram=bool(args.fast_grand_max),
+        fast_engram_bf16_gate=bool(args.fast_grand_max),
+        fast_engram_mxfp8=bool(args.fast_grand_max and args.use_mxfp8_hid),
+        fast_mhc_sinkhorn=bool(args.fast_grand_max),
+        fast_mhc_mixin=bool(args.fast_grand_max),
+        fast_mhc_mixout=bool(args.fast_grand_max),
+        fast_mhc_deferred_rms=bool(args.fast_grand_max),
     )
 
     # Build exact Iso-FLOPs stage plan
@@ -360,7 +369,7 @@ def main() -> None:
     fast_cfg = FastNPUConfig(
         use_triton_cswiglu=True,
         preshift_labels=True,
-        use_mxfp8_linear=False,
+        use_mxfp8_linear=bool(args.use_mxfp8_hid),
         use_mxfp8_lm_head=False,
         use_mxfp8_moe=False,
         z_loss_weight=float(args.z_loss_weight),

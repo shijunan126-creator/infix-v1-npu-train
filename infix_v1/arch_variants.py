@@ -112,6 +112,15 @@ class ArchConfig:
     use_mtp: bool = False  # DeepSeek-V3 sequential MTP (depth 1, k=2)
     mtp_loss_weight: float = 0.3
 
+    # Phase 4 Ascend 950PR fast grand_max toggles (default False for exact backward compat)
+    fast_engram: bool = False
+    fast_engram_bf16_gate: bool = False
+    fast_engram_mxfp8: bool = False
+    fast_mhc_sinkhorn: bool = False
+    fast_mhc_mixin: bool = False
+    fast_mhc_mixout: bool = False
+    fast_mhc_deferred_rms: bool = False
+
 
 def build_canonical_vocab_lut(
     tokenizer_dir: Optional[str | Path],
@@ -195,21 +204,45 @@ class MHCSublayer(nn.Module):
         # Detached zero-sync telemetry tensors
         self.last_diag_mean: Optional[torch.Tensor] = None
         self.last_sinkhorn_err: Optional[torch.Tensor] = None
+        self.use_fast_sinkhorn: bool = False
+        self.use_fast_mixin: bool = False
+        self.use_fast_mixout: bool = False
+        self.use_fast_deferred_rms: bool = False
 
     def compute_H(
         self, x_streams: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         B, S, n, C = x_streams.shape
         x_flat = x_streams.reshape(B, S, n * C)
-        if torch_npu is not None and x_flat.device.type == "npu" and x_flat.dtype in (torch.bfloat16, torch.float16):
-            ones = self._rms_ones if self._rms_ones.dtype == x_flat.dtype else self._rms_ones.to(x_flat.dtype)
-            x_norm = torch_npu.npu_rms_norm(x_flat, ones, epsilon=1e-6)[0]
+        w = self.phi.weight if self.phi.weight.dtype == x_flat.dtype else self.phi.weight.to(x_flat.dtype)
+        if self.use_fast_deferred_rms and x_flat.device.type == "npu" and x_flat.dtype == torch.bfloat16:
+            from .fast_grand_max import TritonDeferredRMSLinear
+            proj = TritonDeferredRMSLinear.apply(x_flat.reshape(B * S, n * C), w).view(B, S, -1)
         else:
-            inv_rms = torch.rsqrt(x_flat.float().pow(2).mean(dim=-1, keepdim=True) + 1e-6)
-            x_norm = (x_flat.float() * inv_rms).to(x_flat.dtype)
-        w = self.phi.weight if self.phi.weight.dtype == x_norm.dtype else self.phi.weight.to(x_norm.dtype)
-        proj = F.linear(x_norm, w).float()
+            if torch_npu is not None and x_flat.device.type == "npu" and x_flat.dtype in (torch.bfloat16, torch.float16):
+                ones = self._rms_ones if self._rms_ones.dtype == x_flat.dtype else self._rms_ones.to(x_flat.dtype)
+                x_norm = torch_npu.npu_rms_norm(x_flat, ones, epsilon=1e-6)[0]
+            else:
+                inv_rms = torch.rsqrt(x_flat.float().pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+                x_norm = (x_flat.float() * inv_rms).to(x_flat.dtype)
+            proj = F.linear(x_norm, w)
 
+        if self.use_fast_sinkhorn and n == 4 and x_flat.device.type == "npu" and proj.dtype == torch.bfloat16:
+            from .fast_grand_max import TritonMHCSinkhorn
+            H_pre, H_post, m = TritonMHCSinkhorn.apply(
+                proj, self.alpha_pre, self.alpha_post, self.alpha_res,
+                self.b_pre, self.b_post, self.b_res, self.sinkhorn_iters,
+            )
+            if self.record_telemetry:
+                with torch.no_grad():
+                    md = m.detach().float()
+                    self.last_diag_mean = md.diagonal(dim1=-2, dim2=-1).mean()
+                    row_err = (md.sum(dim=-1) - 1.0).abs().amax()
+                    col_err = (md.sum(dim=-2) - 1.0).abs().amax()
+                    self.last_sinkhorn_err = torch.maximum(row_err, col_err)
+            return H_pre, H_post, m
+
+        proj = proj.float()
         p_pre, p_post, p_res = proj.split((n, n, n * n), dim=-1)
         t_pre = self.alpha_pre.float() * p_pre + self.b_pre.float()
         t_post = self.alpha_post.float() * p_post + self.b_post.float()
@@ -235,6 +268,9 @@ class MHCSublayer(nn.Module):
         return H_pre, H_post, m
 
     def mix_in(self, x_streams: torch.Tensor, H_pre: torch.Tensor) -> torch.Tensor:
+        if self.use_fast_mixin and self.n == 4 and x_streams.device.type == "npu" and x_streams.dtype == torch.bfloat16:
+            from .fast_grand_max import TritonMHCMixIn
+            return TritonMHCMixIn.apply(x_streams, H_pre)
         return (H_pre.to(x_streams.dtype).unsqueeze(-1) * x_streams).sum(dim=2)
 
     def mix_out(
@@ -244,6 +280,9 @@ class MHCSublayer(nn.Module):
         H_res: torch.Tensor,
         H_post: torch.Tensor,
     ) -> torch.Tensor:
+        if self.use_fast_mixout and self.n == 4 and x_streams.device.type == "npu" and x_streams.dtype == torch.bfloat16:
+            from .fast_grand_max import TritonMHCMixOut
+            return TritonMHCMixOut.apply(x_streams, y, H_res, H_post)
         dt = x_streams.dtype
         return torch.matmul(H_res.to(dt), x_streams) + H_post.to(dt).unsqueeze(-1) * y.unsqueeze(2)
 
@@ -320,6 +359,8 @@ class EngramModule(nn.Module):
 
         # Detached zero-sync telemetry tensors
         self.record_telemetry: bool = True
+        self.use_bf16_gate: bool = False
+        self.use_mxfp8_proj: bool = False
         self.last_gate_mean: Optional[torch.Tensor] = None
         self.last_gate_std: Optional[torch.Tensor] = None
 
@@ -353,16 +394,26 @@ class EngramModule(nn.Module):
         if e.dtype != x.dtype:
             e = e.to(x.dtype)
 
-        w_v = self.w_v.weight if self.w_v.weight.dtype == e.dtype else self.w_v.weight.to(e.dtype)
-        w_k = self.w_k.weight if self.w_k.weight.dtype == e.dtype else self.w_k.weight.to(e.dtype)
         # Raw linear value projection (matches DeepSeek Engram paper: no RMSNorm on V -> zero step-0 shock!)
-        v = F.linear(e, w_v)  # [B, S, C]
+        if self.use_mxfp8_proj and e.dtype == torch.bfloat16:
+            from .fast_npu import _lin
+            v = _lin(e, self.w_v, True)
+            k_raw = _lin(e, self.w_k, True)
+        else:
+            w_v = self.w_v.weight if self.w_v.weight.dtype == e.dtype else self.w_v.weight.to(e.dtype)
+            w_k = self.w_k.weight if self.w_k.weight.dtype == e.dtype else self.w_k.weight.to(e.dtype)
+            v = F.linear(e, w_v)  # [B, S, C]
+            k_raw = F.linear(e, w_k)
 
         if x.ndim == 3:
-            k = self.norm_k(F.linear(e, w_k))  # [B, S, C]
+            k = self.norm_k(k_raw)  # [B, S, C]
             hn = self.norm_h(x)
-            alpha = torch.sigmoid((hn.float() * k.float()).sum(dim=-1, keepdim=True) * self.gate_scale)
-            gated = alpha.to(x.dtype) * v
+            if self.use_bf16_gate:
+                alpha = torch.sigmoid((hn * k).sum(dim=-1, keepdim=True) * self.gate_scale)
+                gated = alpha * v
+            else:
+                alpha = torch.sigmoid((hn.float() * k.float()).sum(dim=-1, keepdim=True) * self.gate_scale)
+                gated = alpha.to(x.dtype) * v
             g_norm = self.norm_v(gated)
             g_t = g_norm.transpose(1, 2)  # [B, C, S]
             g_pad = F.pad(g_t, (self.conv_k - 1, 0))
@@ -371,10 +422,14 @@ class EngramModule(nn.Module):
             out = gated + F.silu(cv)
         else:
             n = self.mhc_n
-            k = self.norm_k(F.linear(e, w_k).view(B, S, n, C))  # [B, S, n, C]
+            k = self.norm_k(k_raw.view(B, S, n, C))  # [B, S, n, C]
             hn = self.norm_h(x)
-            alpha = torch.sigmoid((hn.float() * k.float()).sum(dim=-1, keepdim=True) * self.gate_scale)
-            gated = alpha.to(x.dtype) * v.unsqueeze(2)
+            if self.use_bf16_gate:
+                alpha = torch.sigmoid((hn * k).sum(dim=-1, keepdim=True) * self.gate_scale)
+                gated = alpha * v.unsqueeze(2)
+            else:
+                alpha = torch.sigmoid((hn.float() * k.float()).sum(dim=-1, keepdim=True) * self.gate_scale)
+                gated = alpha.to(x.dtype) * v.unsqueeze(2)
             g_norm = self.norm_v(gated)
             g_t = g_norm.permute(0, 2, 3, 1).reshape(B * n, C, S)
             g_pad = F.pad(g_t, (self.conv_k - 1, 0))
@@ -608,6 +663,11 @@ def apply_arch_variants(
                 layer.mhc_ffn = MHCSublayer(
                     hidden_size, n_s, sk_iters, arch_cfg.mhc_alpha_init, sublayer_idx=2 * i + 1
                 ).to(device=device, dtype=torch.bfloat16)
+            for sub in (layer.mhc_attn, layer.mhc_ffn):
+                sub.use_fast_sinkhorn = bool(arch_cfg.fast_mhc_sinkhorn)
+                sub.use_fast_mixin = bool(arch_cfg.fast_mhc_mixin)
+                sub.use_fast_mixout = bool(arch_cfg.fast_mhc_mixout)
+                sub.use_fast_deferred_rms = bool(arch_cfg.fast_mhc_deferred_rms)
 
     # 1b. Kimi Block AttnRes
     if arch_cfg.use_attnres:
@@ -690,7 +750,7 @@ def apply_arch_variants(
         engram_dict = nn.ModuleDict()
         mhc_n_for_eng = int(arch_cfg.mhc_n) if arch_cfg.use_mhc else 1
         for s_i, layer_idx in enumerate(sites):
-            engram_dict[str(layer_idx)] = EngramModule(
+            eng_mod = EngramModule(
                 hidden_size=hidden_size,
                 vocab_size=int(cfg.vocab_size),
                 canon_lut=canon_lut,
@@ -704,6 +764,12 @@ def apply_arch_variants(
                 rms_norm_eps=float(cfg.rms_norm_eps),
                 site_seed_offset=s_i * 2,
             ).to(device=device, dtype=torch.bfloat16)
+            if arch_cfg.fast_engram:
+                for nm in (eng_mod.norm_h, eng_mod.norm_k, eng_mod.norm_v):
+                    nm.forward = types.MethodType(fast_rms_norm_forward, nm)
+                eng_mod.use_bf16_gate = bool(arch_cfg.fast_engram_bf16_gate)
+                eng_mod.use_mxfp8_proj = bool(arch_cfg.fast_engram_mxfp8)
+            engram_dict[str(layer_idx)] = eng_mod
         inner.engram_modules = engram_dict
         inner._engram_sites = sites
     else:

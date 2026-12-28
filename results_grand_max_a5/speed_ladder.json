@@ -1,0 +1,258 @@
+{
+  "ladder": [
+    {
+      "label": "G0_eager_bf16_m8g16",
+      "num_layers": 10,
+      "n_routed": 64,
+      "top_k": 4,
+      "mbs": 8,
+      "ga": 16,
+      "tok_per_step": 262144,
+      "mxfp8_hid": false,
+      "arch_flags": {},
+      "step_ms": 6232.06,
+      "tok_per_s": 42063.8,
+      "peak_hbm_gb": 46.16
+    },
+    {
+      "label": "G1_eager_mxfp8_m16g8",
+      "num_layers": 10,
+      "n_routed": 64,
+      "top_k": 4,
+      "mbs": 16,
+      "ga": 8,
+      "tok_per_step": 262144,
+      "mxfp8_hid": true,
+      "arch_flags": {},
+      "step_ms": 6043.33,
+      "tok_per_s": 43377.4,
+      "peak_hbm_gb": 83.55
+    },
+    {
+      "label": "G2_fast_engram_rmsnorm_m8g16",
+      "num_layers": 10,
+      "n_routed": 64,
+      "top_k": 4,
+      "mbs": 8,
+      "ga": 16,
+      "tok_per_step": 262144,
+      "mxfp8_hid": true,
+      "arch_flags": {
+        "fast_engram": true
+      },
+      "step_ms": 5442.18,
+      "tok_per_s": 48168.9,
+      "peak_hbm_gb": 51.78
+    },
+    {
+      "label": "G3_fast_engram_full_m8g16",
+      "num_layers": 10,
+      "n_routed": 64,
+      "top_k": 4,
+      "mbs": 8,
+      "ga": 16,
+      "tok_per_step": 262144,
+      "mxfp8_hid": true,
+      "arch_flags": {
+        "fast_engram": true,
+        "fast_engram_bf16_gate": true,
+        "fast_engram_mxfp8": true
+      },
+      "step_ms": 5342.84,
+      "tok_per_s": 49064.5,
+      "peak_hbm_gb": 47.22
+    },
+    {
+      "label": "G4_plus_triton_sinkhorn128_m8g16",
+      "num_layers": 10,
+      "n_routed": 64,
+      "top_k": 4,
+      "mbs": 8,
+      "ga": 16,
+      "tok_per_step": 262144,
+      "mxfp8_hid": true,
+      "arch_flags": {
+        "fast_engram": true,
+        "fast_engram_bf16_gate": true,
+        "fast_engram_mxfp8": true,
+        "fast_mhc_sinkhorn": true
+      },
+      "step_ms": 5185.98,
+      "tok_per_s": 50548.6,
+      "peak_hbm_gb": 50.74
+    },
+    {
+      "label": "G5_plus_triton_mixin_m8g16",
+      "num_layers": 10,
+      "n_routed": 64,
+      "top_k": 4,
+      "mbs": 8,
+      "ga": 16,
+      "tok_per_step": 262144,
+      "mxfp8_hid": true,
+      "arch_flags": {
+        "fast_engram": true,
+        "fast_engram_bf16_gate": true,
+        "fast_engram_mxfp8": true,
+        "fast_mhc_sinkhorn": true,
+        "fast_mhc_mixin": true
+      },
+      "step_ms": 4947.77,
+      "tok_per_s": 52982.2,
+      "peak_hbm_gb": 52.78
+    },
+    {
+      "label": "G6_plus_triton_mixout_m8g16",
+      "num_layers": 10,
+      "n_routed": 64,
+      "top_k": 4,
+      "mbs": 8,
+      "ga": 16,
+      "tok_per_step": 262144,
+      "mxfp8_hid": true,
+      "arch_flags": {
+        "fast_engram": true,
+        "fast_engram_bf16_gate": true,
+        "fast_engram_mxfp8": true,
+        "fast_mhc_sinkhorn": true,
+        "fast_mhc_mixin": true,
+        "fast_mhc_mixout": true
+      },
+      "step_ms": 4741.2,
+      "tok_per_s": 55290.7,
+      "peak_hbm_gb": 46.67
+    },
+    {
+      "label": "G7_plus_deferred_rms_m8g16",
+      "num_layers": 10,
+      "n_routed": 64,
+      "top_k": 4,
+      "mbs": 8,
+      "ga": 16,
+      "tok_per_step": 262144,
+      "mxfp8_hid": true,
+      "arch_flags": {
+        "fast_engram": true,
+        "fast_engram_bf16_gate": true,
+        "fast_engram_mxfp8": true,
+        "fast_mhc_sinkhorn": true,
+        "fast_mhc_mixin": true,
+        "fast_mhc_mixout": true,
+        "fast_mhc_deferred_rms": true
+      },
+      "step_ms": 4638.13,
+      "tok_per_s": 56519.4,
+      "peak_hbm_gb": 48.25
+    },
+    {
+      "label": "G7_plus_deferred_rms_m16g8",
+      "num_layers": 10,
+      "n_routed": 64,
+      "top_k": 4,
+      "mbs": 16,
+      "ga": 8,
+      "tok_per_step": 262144,
+      "mxfp8_hid": true,
+      "arch_flags": {
+        "fast_engram": true,
+        "fast_engram_bf16_gate": true,
+        "fast_engram_mxfp8": true,
+        "fast_mhc_sinkhorn": true,
+        "fast_mhc_mixin": true,
+        "fast_mhc_mixout": true,
+        "fast_mhc_deferred_rms": true
+      },
+      "step_ms": 4655.62,
+      "tok_per_s": 56307.0,
+      "peak_hbm_gb": 80.14
+    },
+    {
+      "label": "G7_bf16_all_fused_m8g16",
+      "num_layers": 10,
+      "n_routed": 64,
+      "top_k": 4,
+      "mbs": 8,
+      "ga": 16,
+      "tok_per_step": 262144,
+      "mxfp8_hid": false,
+      "arch_flags": {
+        "fast_engram": true,
+        "fast_engram_bf16_gate": true,
+        "fast_engram_mxfp8": true,
+        "fast_mhc_sinkhorn": true,
+        "fast_mhc_mixin": true,
+        "fast_mhc_mixout": true,
+        "fast_mhc_deferred_rms": true
+      },
+      "step_ms": 4748.96,
+      "tok_per_s": 55200.3,
+      "peak_hbm_gb": 56.67
+    },
+    {
+      "label": "G7_S1_6L_E32_k2_m8g16",
+      "num_layers": 6,
+      "n_routed": 32,
+      "top_k": 2,
+      "mbs": 8,
+      "ga": 16,
+      "tok_per_step": 262144,
+      "mxfp8_hid": true,
+      "arch_flags": {
+        "fast_engram": true,
+        "fast_engram_bf16_gate": true,
+        "fast_engram_mxfp8": true,
+        "fast_mhc_sinkhorn": true,
+        "fast_mhc_mixin": true,
+        "fast_mhc_mixout": true,
+        "fast_mhc_deferred_rms": true
+      },
+      "step_ms": 3189.18,
+      "tok_per_s": 82198.0,
+      "peak_hbm_gb": 48.63
+    },
+    {
+      "label": "G7_S2_6L_E32_k4_m8g16",
+      "num_layers": 6,
+      "n_routed": 32,
+      "top_k": 4,
+      "mbs": 8,
+      "ga": 16,
+      "tok_per_step": 262144,
+      "mxfp8_hid": true,
+      "arch_flags": {
+        "fast_engram": true,
+        "fast_engram_bf16_gate": true,
+        "fast_engram_mxfp8": true,
+        "fast_mhc_sinkhorn": true,
+        "fast_mhc_mixin": true,
+        "fast_mhc_mixout": true,
+        "fast_mhc_deferred_rms": true
+      },
+      "step_ms": 3309.39,
+      "tok_per_s": 79212.1,
+      "peak_hbm_gb": 51.72
+    },
+    {
+      "label": "G7_S3_6L_E64_k4_m8g16",
+      "num_layers": 6,
+      "n_routed": 64,
+      "top_k": 4,
+      "mbs": 8,
+      "ga": 16,
+      "tok_per_step": 262144,
+      "mxfp8_hid": true,
+      "arch_flags": {
+        "fast_engram": true,
+        "fast_engram_bf16_gate": true,
+        "fast_engram_mxfp8": true,
+        "fast_mhc_sinkhorn": true,
+        "fast_mhc_mixin": true,
+        "fast_mhc_mixout": true,
+        "fast_mhc_deferred_rms": true
+      },
+      "step_ms": 3336.22,
+      "tok_per_s": 78575.2,
+      "peak_hbm_gb": 54.19
+    }
+  ]
+}

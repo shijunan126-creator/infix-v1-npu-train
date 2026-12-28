@@ -9,6 +9,7 @@
 | 实验主线 | 硬件环境 | 核心实测结果 | 产物目录 |
 |---|---|---|---|
 | **前沿架构消融** *(19 组严格 Iso-FLOPs：14 组 `s10` + 5 组 `md`)* | 双芯 Ascend 910C (`A3`) | **`md5_grand_max`**：`comp=2.91854`（**`-0.12146` / `ppl 20.91 → 18.51`**）；**`md4_grand_fast`**：`2.95711`（**`-0.08289`**，**快 `42.9%`**，纯原生 PyTorch） | [`results_arch_a3/`](results_arch_a3/) |
+| **`grand_max` Ascend 950PR 性能优化** *(Triton `mHC` + 快速 `Engram` + `mxfp8_hid`)* | 单卡 Ascend 950PR (`A5`) | **`42,064 → 56,519 tok/s`（`+34.4%` vs `G0` / `+30.3%` vs `G1`）**，显存 **`83.6 → 48.3 GiB`**，`S1–S3` **`78.6k–82.2k tok/s`**，100 步收敛 **`-0.0387`**（优于 eager） | [`results_grand_max_a5/`](results_grand_max_a5/) |
 | **PACE 训练配方** *(InfiGrow + Muon + WSD + InfiCoScale + BS-Ramp)* | 单卡 Ascend 950PR (`A5`) | Full PACE 较 AdamW+Cosine **节省 `69.30%` FLOPs**（`ppl 83.81 → 44.68`）；Complete PACE **三域全胜**（`comp -0.0437`，`math -0.0914`） | [`results_infigrow/`](results_infigrow/), [`results_muon/`](results_muon/), [`results_pace_full/`](results_pace_full/) |
 | **单卡训练速度引擎** *(BSND Sink FA、Triton SwiGLU、MXFP8、Fast Muon)* | 单卡 Ascend 950PR (`A5`) | **`md` (`1.03B`)**：`47,808 →` **`108,067 tok/s`（`2.26×`）**；**`mini` (`1.90B`)**：`33,886 →` **`81,650 tok/s`（`2.41×`）**；`15.4B` Chinchilla 预计 `89.5h → 39.6h` | [`results_speed/`](results_speed/) |
 | **长程预训练与漂移修复** *(`FastNpuLinearCEZLoss` + `mxfp8_hid`)* | 单卡 Ascend 950PR (`A5`) | 修复 CANN 静默忽略 z-loss 与 BF16 logit 漂移（`1.01B` 处 **`-0.4120` loss / `-33.8%` PPL**）；已在 **`1.900B` tok（`comp=2.75773`, `ppl=15.76`）** 无损暂停存档 | [`results_pretrain_15b/`](results_pretrain_15b/) |
@@ -89,6 +90,29 @@
   - **纯原生 PyTorch / 追求墙钟性价比 → `grand_fast`**：`InfiGrow + Block AttnRes(b=2) + Engram + Canon+VRes + GatedAttn`（`1.03B` 实测 **`-0.08289`**，比 `grand_max` **快 `42.9%`**、省 **`3.18h`** 与 **`4.9 GiB`** 显存）。
 
 *（早期 Phase 2 报告 [`summary_8arms.md`](results_arch_a3/summary_8arms.md) / [`summary_md_3arms.md`](results_arch_a3/summary_md_3arms.md) 与最终汇总 [`summary_14arms.md`](results_arch_a3/summary_14arms.md) / [`summary_md_5arms.md`](results_arch_a3/summary_md_5arms.md) 均保留在 `results_arch_a3/` 下。）*
+
+### `grand_max` 在 Ascend 950PR 上的性能优化（`results_grand_max_a5/`）
+
+在 [`infix_v1/fast_grand_max.py`](infix_v1/fast_grand_max.py) 中实现了可开关的 Triton-Ascend 3.6.0 融合算子（通过 [`scripts/train_arch_ablation_npu.py`](scripts/train_arch_ablation_npu.py) 的 `--fast-grand-max --use-mxfp8-hid` 开启），并补齐了 `Engram` `npu_rms_norm` / `MXFP8` 投影与 AdamW `_foreach_copy_` 批量回写。全部单测余弦一致性 **`cos ≥ 0.999993`**（`mhc_sk dap_rel = 1.53e-6`）：
+- `mhc_mixin (16,256)`：`2.359 → 0.771 ms`（**`3.06×`**）· `mhc_sinkhorn (K=10, BLOCK_R=128)`：`3.238 → 1.621 ms`（**`2.00×`**）· `mhc_mixout (16,256)`：`3.223 → 2.075 ms`（**`1.55×`**）· `TritonDeferredRMSLinear`（零 `x_norm` 分配）：`1.041 → 0.778 ms`（**`1.34×`**）· `Engram npu_rms_norm`：`68.59 → 22.99 ms`（**`2.98×`**）。
+
+![InfiX-V1 grand_max Optimization on Ascend 950PR](results_grand_max_a5/figures/grand_max_a5_speed.png)
+
+| 阶段 | 新增优化（`md 1.03B grand_max`, `262K tok/step`） | `step_ms` | 吞吐 (`tok/s`) | vs `G0` | vs `G1` | 峰值显存 |
+|---|---|---:|---:|---:|---:|---:|
+| `G0` | Eager BF16 (`mbs=8, ga=16`) | `6,232` | `42,064` | `1.00×` | — | `46.16 GiB` |
+| `G1` | + `mxfp8_hid` (`mbs=16, ga=8`) | `6,043` | `43,377` | `1.03×` | `1.00×` | `83.55 GiB` |
+| `G2` | + `fast_engram` (`npu_rms_norm`) | `5,442` | `48,169` | `1.15×` | `1.11×` | `51.78 GiB` |
+| `G3` | + `bf16_gate` + `mxfp8 w_k/w_v` | `5,343` | `49,065` | `1.17×` | `1.13×` | `47.22 GiB` |
+| `G4` | + `TritonMHCSinkhorn (BLOCK_R=128)` | `5,186` | `50,549` | `1.20×` | `1.17×` | `50.74 GiB` |
+| `G5` | + `TritonMHCMixIn (16, 256)` | `4,948` | `52,982` | `1.26×` | `1.22×` | `52.78 GiB` |
+| `G6` | + `TritonMHCMixOut (16, 256)` | `4,741` | `55,291` | `1.31×` | `1.27×` | `46.67 GiB` |
+| **`G7`** | **+ `TritonDeferredRMSLinear` (`mbs=8, ga=16`)** | **`4,638`** | **`56,519`** | **`1.344×`** | **`1.303×`** | **`48.25 GiB`** |
+| `G7 S1–S3` | InfiGrow `6L` 阶段（`S1 / S2 / S3`, `mbs=8, ga=16`） | `3,189–3,336` | **`82.2k / 79.2k / 78.6k`** | — | — | `48.6–54.2 GiB` |
+
+- **100 步真实三域收敛一致性（`13.1M tok/组`, `mbs=8, ga=8`, `z=1e-4`）**：`eager_bf16` **`5.89421`**（`40.8k/s`）vs `opt_bf16` **`5.87012`**（`-0.02409`, `52.6k/s`）vs `opt_mxfp8_hid` **`5.85547`**（`-0.03874`, `54.0k/s`, `lse=11.03`）。
+- **40 步全生长校验（`G1/G2/G3`）**：顺利通过（`avg_tps=60,446 tok/s`, 峰值 `42.93 GiB`, `G1/G2` 跳变 `0.000`）。
+- **单卡 950PR 训练周期预估**：`15.4B` token 约 **`65.1h`**（对齐静态 `15.4B` FLOPs 的 `19.1B` InfiGrow token 约 **`81.0h`**，较 eager `grand_max` 节省约 **`24.5h`**）。
 
 ---
 
