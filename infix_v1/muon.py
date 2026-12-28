@@ -26,6 +26,10 @@ def is_muon_param(name: str, param: torch.Tensor) -> bool:
         return False
     if "loop_" in name:
         return False
+    if ".canon_" in name or "attn_res" in name or "vres_logit" in name:
+        return False
+    if ".g_proj." in name and param.shape[0] <= 32:
+        return False
     return True
 
 
@@ -37,6 +41,8 @@ def _no_weight_decay(name: str, param: torch.Tensor) -> bool:
     if "engram" in name and "table" in name:
         return True
     if "loop_" in name:
+        return True
+    if ".canon_" in name or "attn_res" in name or "vres_logit" in name:
         return True
     return False
 

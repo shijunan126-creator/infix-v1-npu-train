@@ -527,153 +527,172 @@ class FastNPUConfig:
     z_loss_weight: float = 0.0
 
 
-def patch_infix_fast_npu(model: nn.Module, cfg: FastNPUConfig) -> nn.Module:
-    """Apply surgical Ascend 950PR optimizations to an InfixV1ForCausalLM in-place."""
-    model._fast_npu_cfg = cfg
+def patch_layer_fast_npu(layer: nn.Module, cfg: FastNPUConfig) -> None:
+    """Apply Ascend NPU surgical patches to a single InfixV1DecoderLayer (incl. MTP layer)."""
     if cfg.use_npu_rmsnorm:
-        for mod in model.modules():
+        for mod in layer.modules():
             if isinstance(mod, InfixV1RMSNorm):
                 mod.forward = types.MethodType(fast_rms_norm_forward, mod)
 
-    # Attention: fused qkv, BSND FlashAttention, cached RoPE / Triton RoPE, optional Triton sink
-    for layer in model.model.layers:
-        attn: InfixV1Attention = layer.self_attn
-        if cfg.use_fused_qkv and not hasattr(attn, "qkv_proj"):
-            q_sz = attn.q_proj.out_features
-            k_sz = attn.k_proj.out_features
-            v_sz = attn.v_proj.out_features
-            in_sz = attn.q_proj.in_features
-            dev, dt = attn.q_proj.weight.device, attn.q_proj.weight.dtype
-            qkv = nn.Linear(in_sz, q_sz + k_sz + v_sz, bias=False, device=dev, dtype=dt)
-            with torch.no_grad():
-                qkv.weight.copy_(torch.cat([attn.q_proj.weight, attn.k_proj.weight, attn.v_proj.weight], dim=0))
-            attn.qkv_proj = qkv
-            attn._qkv_sizes = (q_sz, k_sz, v_sz)
-            del attn.q_proj, attn.k_proj, attn.v_proj
+    attn: InfixV1Attention = layer.self_attn
+    if cfg.use_fused_qkv and not hasattr(attn, "qkv_proj"):
+        q_sz = attn.q_proj.out_features
+        k_sz = attn.k_proj.out_features
+        v_sz = attn.v_proj.out_features
+        in_sz = attn.q_proj.in_features
+        dev, dt = attn.q_proj.weight.device, attn.q_proj.weight.dtype
+        qkv = nn.Linear(in_sz, q_sz + k_sz + v_sz, bias=False, device=dev, dtype=dt)
+        with torch.no_grad():
+            qkv.weight.copy_(torch.cat([attn.q_proj.weight, attn.k_proj.weight, attn.v_proj.weight], dim=0))
+        attn.qkv_proj = qkv
+        attn._qkv_sizes = (q_sz, k_sz, v_sz)
+        del attn.q_proj, attn.k_proj, attn.v_proj
 
-        def _make_attn_fwd(
-            _fqkv=cfg.use_fused_qkv,
-            _frope=cfg.use_fast_rope,
-            _bsnd=cfg.use_bsnd_fa,
-            _tsink=cfg.use_triton_sink,
-            _trope=cfg.use_triton_rope,
-            _cfg=cfg,
+    def _make_attn_fwd(
+        _fqkv=cfg.use_fused_qkv,
+        _frope=cfg.use_fast_rope,
+        _bsnd=cfg.use_bsnd_fa,
+        _tsink=cfg.use_triton_sink,
+        _trope=cfg.use_triton_rope,
+        _cfg=cfg,
+    ):
+        def _attn_fwd(
+            self: InfixV1Attention,
+            hidden_states: torch.Tensor,
+            attention_mask: Optional[torch.Tensor],
+            position_ids=None,
+            past_key_value=None,
+            cache_position=None,
+            position_embeddings=None,
+            vres_cache: Optional[dict] = None,
+            **kwargs,
         ):
-            def _attn_fwd(
-                self: InfixV1Attention,
-                hidden_states: torch.Tensor,
-                attention_mask: Optional[torch.Tensor],
-                position_ids=None,
-                past_key_value=None,
-                cache_position=None,
-                position_embeddings=None,
-                **kwargs,
-            ):
-                _mx = _cfg.use_mxfp8_linear
-                bs, seq, _ = hidden_states.shape
-                if _fqkv:
-                    qkv = _lin(hidden_states, self.qkv_proj, _mx)
-                    q, k, v = qkv.split(self._qkv_sizes, dim=-1)
-                else:
-                    q = _lin(hidden_states, self.q_proj, _mx)
-                    k = _lin(hidden_states, self.k_proj, _mx)
-                    v = _lin(hidden_states, self.v_proj, _mx)
+            _mx = _cfg.use_mxfp8_linear
+            bs, seq, _ = hidden_states.shape
+            if _fqkv:
+                qkv = _lin(hidden_states, self.qkv_proj, _mx)
+                q, k, v = qkv.split(self._qkv_sizes, dim=-1)
+            else:
+                q = _lin(hidden_states, self.q_proj, _mx)
+                k = _lin(hidden_states, self.k_proj, _mx)
+                v = _lin(hidden_states, self.v_proj, _mx)
 
-                q = self.q_norm(q.view(bs, seq, self.num_attention_heads, self.head_dim))
-                k = self.k_norm(k.view(bs, seq, self.num_key_value_heads, self.head_dim))
-                v = v.view(bs, seq, self.num_key_value_heads, self.v_head_dim)
+            q = self.q_norm(q.view(bs, seq, self.num_attention_heads, self.head_dim))
+            k = self.k_norm(k.view(bs, seq, self.num_key_value_heads, self.head_dim))
+            v = v.view(bs, seq, self.num_key_value_heads, self.v_head_dim)
 
-                if _bsnd and past_key_value is None and attention_mask is None:
-                    if _frope:
-                        q, k = _fast_partial_rope(
-                            q, k, seq, self.rotary_emb.rotary_dim, self.rotary_emb.rope_theta,
-                            bsnd=True, use_triton_rope=_trope,
-                        )
-                    else:
-                        if position_ids is None:
-                            position_ids = cache_position.unsqueeze(0) if cache_position is not None else None
-                        cos, sin = self.rotary_emb(hidden_states, position_ids)
-                        q, k = _apply_rotary_pos_emb(q.transpose(1, 2), k.transpose(1, 2), cos, sin)
-                        q, k = q.transpose(1, 2), k.transpose(1, 2)
+            # Value Residual (ResFormer / SATFormer) with separate full/swa anchors
+            if vres_cache is not None:
+                v_key = "swa" if self.is_sliding else "full"
+                if v_key not in vres_cache:
+                    vres_cache[v_key] = v
+                elif hasattr(self, "vres_logit"):
+                    lam = torch.sigmoid(self.vres_logit.float()).view(1, 1, -1, 1)
+                    if getattr(self, "record_telemetry", False):
+                        with torch.no_grad():
+                            self.last_vres_lam = lam.detach().mean()
+                    lam_dt = lam.to(v.dtype)
+                    v = (1.0 - lam_dt) * v + lam_dt * vres_cache[v_key]
 
-                    atten_mask = _get_npu_causal_mask(q.device, 2048)
-                    sparse_mode = 4 if self.sliding_window is not None else 3
-                    pre_t = (int(self.sliding_window) - 1) if self.sliding_window is not None else 2147483647
-                    if self.softmax_offset is not None:
-                        attn_out = FastNpuSinkFlashAttentionBSND.apply(
-                            q, k, v, self.softmax_offset, atten_mask,
-                            self.scaling, sparse_mode, pre_t, 0, _tsink,
-                        )
-                    else:
-                        attn_out = torch_npu.npu_fusion_attention(
-                            q.contiguous(), k.contiguous(), v.contiguous(),
-                            head_num=self.num_attention_heads,
-                            input_layout="BSND", scale=self.scaling,
-                            atten_mask=atten_mask, sparse_mode=sparse_mode,
-                            pre_tockens=pre_t, next_tockens=0,
-                        )[0]
-                    return _lin(attn_out.reshape(bs, seq, -1), self.o_proj, _mx), None
+            def _apply_attn_gate(a_out: torch.Tensor) -> torch.Tensor:
+                if not hasattr(self, "g_proj"):
+                    return a_out.reshape(bs, seq, -1)
+                g = torch.sigmoid(_lin(hidden_states, self.g_proj, _mx))
+                if getattr(self, "record_telemetry", False):
+                    with torch.no_grad():
+                        self.last_attn_gate_mean = g.detach().float().mean()
+                if getattr(self, "_gated_attn_mode", "headwise") == "headwise":
+                    return (a_out * g.unsqueeze(-1)).reshape(bs, seq, -1)
+                return a_out.reshape(bs, seq, -1) * g
 
-                # BNSD fallback
-                q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
-                if _frope and past_key_value is None:
+            if _bsnd and past_key_value is None and attention_mask is None:
+                if _frope:
                     q, k = _fast_partial_rope(
                         q, k, seq, self.rotary_emb.rotary_dim, self.rotary_emb.rope_theta,
-                        bsnd=False, use_triton_rope=False,
+                        bsnd=True, use_triton_rope=_trope,
                     )
                 else:
                     if position_ids is None:
                         position_ids = cache_position.unsqueeze(0) if cache_position is not None else None
                     cos, sin = self.rotary_emb(hidden_states, position_ids)
-                    q, k = _apply_rotary_pos_emb(q, k, cos, sin)
-                attn_out, attn_w = _npu_fusion_attention_forward(
-                    self, q, k, v, attention_mask,
-                    dropout=0.0, scaling=self.scaling,
-                    sliding_window=self.sliding_window,
-                    position_ids=position_ids,
-                    s_aux=self.softmax_offset,
-                    **kwargs,
-                )
-                return _lin(attn_out.reshape(bs, seq, -1), self.o_proj, _mx), attn_w
-            return _attn_fwd
+                    q, k = _apply_rotary_pos_emb(q.transpose(1, 2), k.transpose(1, 2), cos, sin)
+                    q, k = q.transpose(1, 2), k.transpose(1, 2)
 
-        attn.forward = types.MethodType(_make_attn_fwd(), attn)
+                atten_mask = _get_npu_causal_mask(q.device, 2048)
+                sparse_mode = 4 if self.sliding_window is not None else 3
+                pre_t = (int(self.sliding_window) - 1) if self.sliding_window is not None else 2147483647
+                if self.softmax_offset is not None:
+                    attn_out = FastNpuSinkFlashAttentionBSND.apply(
+                        q, k, v, self.softmax_offset, atten_mask,
+                        self.scaling, sparse_mode, pre_t, 0, _tsink,
+                    )
+                else:
+                    attn_out = torch_npu.npu_fusion_attention(
+                        q.contiguous(), k.contiguous(), v.contiguous(),
+                        head_num=self.num_attention_heads,
+                        input_layout="BSND", scale=self.scaling,
+                        atten_mask=atten_mask, sparse_mode=sparse_mode,
+                        pre_tockens=pre_t, next_tockens=0,
+                    )[0]
+                return _lin(_apply_attn_gate(attn_out), self.o_proj, _mx), None
+
+            # BNSD fallback
+            q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+            if _frope and past_key_value is None:
+                q, k = _fast_partial_rope(
+                    q, k, seq, self.rotary_emb.rotary_dim, self.rotary_emb.rope_theta,
+                    bsnd=False, use_triton_rope=False,
+                )
+            else:
+                if position_ids is None:
+                    position_ids = cache_position.unsqueeze(0) if cache_position is not None else None
+                cos, sin = self.rotary_emb(hidden_states, position_ids)
+                q, k = _apply_rotary_pos_emb(q, k, cos, sin)
+            attn_out, attn_w = _npu_fusion_attention_forward(
+                self, q, k, v, attention_mask,
+                dropout=0.0, scaling=self.scaling,
+                sliding_window=self.sliding_window,
+                position_ids=position_ids,
+                s_aux=self.softmax_offset,
+                **kwargs,
+            )
+            return _lin(_apply_attn_gate(attn_out), self.o_proj, _mx), attn_w
+        return _attn_fwd
+
+    attn.forward = types.MethodType(_make_attn_fwd(), attn)
 
     # Dense & shared MLPs
-    for layer in model.model.layers:
-        mlps = [layer.share_expert] if getattr(layer, "is_moe_layer", False) else [layer.mlp]
-        for mlp in mlps:
-            if cfg.use_fused_dense_gu and not hasattr(mlp, "gate_up_proj"):
-                h_sz, i_sz = mlp.gate_proj.in_features, mlp.gate_proj.out_features
-                dev, dt = mlp.gate_proj.weight.device, mlp.gate_proj.weight.dtype
-                gu = nn.Linear(h_sz, 2 * i_sz, bias=False, device=dev, dtype=dt)
-                with torch.no_grad():
-                    gu.weight.copy_(torch.cat([mlp.gate_proj.weight, mlp.up_proj.weight], dim=0))
-                mlp.gate_up_proj = gu
-                del mlp.gate_proj, mlp.up_proj
+    mlps = [layer.share_expert] if getattr(layer, "is_moe_layer", False) else [layer.mlp]
+    for mlp in mlps:
+        if cfg.use_fused_dense_gu and not hasattr(mlp, "gate_up_proj"):
+            h_sz, i_sz = mlp.gate_proj.in_features, mlp.gate_proj.out_features
+            dev, dt = mlp.gate_proj.weight.device, mlp.gate_proj.weight.dtype
+            gu = nn.Linear(h_sz, 2 * i_sz, bias=False, device=dev, dtype=dt)
+            with torch.no_grad():
+                gu.weight.copy_(torch.cat([mlp.gate_proj.weight, mlp.up_proj.weight], dim=0))
+            mlp.gate_up_proj = gu
+            del mlp.gate_proj, mlp.up_proj
 
-            def _make_mlp_fwd(_fgu=cfg.use_fused_dense_gu, _cfg=cfg, _tcsw=cfg.use_triton_cswiglu):
-                def _mlp_fwd(self: InfixV1MLP, x: torch.Tensor) -> torch.Tensor:
-                    _mx = _cfg.use_mxfp8_linear
-                    if _fgu:
-                        gu = _lin(x, self.gate_up_proj, _mx)
-                        h = _swiglu_maybe_clamped(gu, self.limit, _tcsw)
-                    else:
-                        g = _lin(x, self.gate_proj, _mx)
-                        u = _lin(x, self.up_proj, _mx)
-                        if self.limit > 0:
-                            g = g.clamp(max=self.limit)
-                            u = u.clamp(min=-self.limit, max=self.limit)
-                        h = self.act_fn(g) * u
-                    return _lin(h, self.down_proj, _mx)
-                return _mlp_fwd
+        def _make_mlp_fwd(_fgu=cfg.use_fused_dense_gu, _cfg=cfg, _tcsw=cfg.use_triton_cswiglu):
+            def _mlp_fwd(self: InfixV1MLP, x: torch.Tensor) -> torch.Tensor:
+                _mx = _cfg.use_mxfp8_linear
+                if _fgu:
+                    gu = _lin(x, self.gate_up_proj, _mx)
+                    h = _swiglu_maybe_clamped(gu, self.limit, _tcsw)
+                else:
+                    g = _lin(x, self.gate_proj, _mx)
+                    u = _lin(x, self.up_proj, _mx)
+                    if self.limit > 0:
+                        g = g.clamp(max=self.limit)
+                        u = u.clamp(min=-self.limit, max=self.limit)
+                    h = self.act_fn(g) * u
+                return _lin(h, self.down_proj, _mx)
+            return _mlp_fwd
 
-            mlp.forward = types.MethodType(_make_mlp_fwd(), mlp)
+        mlp.forward = types.MethodType(_make_mlp_fwd(), mlp)
 
-    # Routed MoE layers
-    for layer in model.model.layers:
-        if not getattr(layer, "is_moe_layer", False):
-            continue
+    # Routed MoE layer
+    if getattr(layer, "is_moe_layer", False):
         moe: InfixV1MoEMLP = layer.moe
         if cfg.use_fused_moe_gu and not hasattr(moe, "gate_up_weight"):
             moe.gate_up_weight = nn.Parameter(
@@ -720,6 +739,18 @@ def patch_infix_fast_npu(model: nn.Module, cfg: FastNPUConfig) -> nn.Module:
 
         moe.forward = types.MethodType(_make_moe_fwd(), moe)
 
+
+def patch_infix_fast_npu(model: nn.Module, cfg: FastNPUConfig) -> nn.Module:
+    """Apply surgical Ascend 950PR optimizations to an InfixV1ForCausalLM in-place."""
+    model._fast_npu_cfg = cfg
+    if cfg.use_npu_rmsnorm:
+        for mod in model.modules():
+            if isinstance(mod, InfixV1RMSNorm):
+                mod.forward = types.MethodType(fast_rms_norm_forward, mod)
+
+    for layer in model.model.layers:
+        patch_layer_fast_npu(layer, cfg)
+
     # Pre-lm_head slicing (MASSIVE win: never slice [B, S, 129280]!) + npu_cross_entropy_loss + optional MXFP8 lm_head
     if cfg.use_fast_ce or cfg.use_mxfp8_lm_head:
         _use_fce = cfg.use_fast_ce
@@ -734,6 +765,7 @@ def patch_infix_fast_npu(model: nn.Module, cfg: FastNPUConfig) -> nn.Module:
             past_key_values=None,
             inputs_embeds=None,
             labels=None,
+            labels_mtp=None,
             use_cache=None,
             cache_position=None,
             logits_to_keep=0,
@@ -763,6 +795,21 @@ def patch_infix_fast_npu(model: nn.Module, cfg: FastNPUConfig) -> nn.Module:
                     stats: list = []
                     loss = FastNpuLinearCEZLoss.apply(h_flat, self.lm_head.weight, l_flat, eff_z, stats)
                     self._last_ce_loss, self._last_z_loss = stats[0]
+                    mtp_mod = getattr(self, "mtp_module", None)
+                    if self.training and labels_mtp is not None and mtp_mod is not None:
+                        h_mtp = mtp_mod(hidden_states, labels, self.model.embed_tokens)
+                        mtp_stats: list = []
+                        loss_mtp = FastNpuLinearCEZLoss.apply(
+                            h_mtp.reshape(-1, h_mtp.shape[-1]),
+                            self.lm_head.weight,
+                            labels_mtp.reshape(-1),
+                            eff_z,
+                            mtp_stats,
+                        )
+                        self._last_mtp_ce_loss = mtp_stats[0][0]
+                        loss = loss + float(mtp_mod.loss_weight) * loss_mtp
+                    else:
+                        self._last_mtp_ce_loss = None
                     return InfixV1CausalLMOutputWithPast(loss=loss, logits=None, past_key_values=outputs.past_key_values)
                 _mx_lm = _cfg.use_mxfp8_lm_head
                 if _mx_lm and h_flat.shape[0] % 32 == 0 and h_flat.shape[1] % 32 == 0 and self.lm_head.weight.shape[0] % 32 == 0:
@@ -775,6 +822,7 @@ def patch_infix_fast_npu(model: nn.Module, cfg: FastNPUConfig) -> nn.Module:
                     loss = F.cross_entropy(logits.float(), l_flat)
                 self._last_ce_loss = loss.detach().float()
                 self._last_z_loss = None
+                self._last_mtp_ce_loss = None
                 return InfixV1CausalLMOutputWithPast(loss=loss, logits=None, past_key_values=outputs.past_key_values)
 
             slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep

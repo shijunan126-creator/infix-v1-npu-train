@@ -82,6 +82,8 @@ def _compute_n_act_for_stage(
     ltypes = _make_layer_types(num_layers)
     first_k = d["first_k_dense_replace"]
 
+    seen_vres_kinds: set[str] = set()
+
     def _one_layer(idx: int) -> int:
         is_swa = ltypes[idx] == "sliding_attention"
         n_q = d["swa_num_attention_heads"] if is_swa else d["num_attention_heads"]
@@ -89,19 +91,34 @@ def _compute_n_act_for_stage(
         hd = d["swa_head_dim"] if is_swa else d["head_dim"]
         vhd = d["swa_v_head_dim"] if is_swa else d["v_head_dim"]
         attn_p = H * (n_q * hd + n_kv * hd + n_kv * vhd + n_q * vhd) + 2 * hd + n_q
+        if arch_cfg.gated_attn_mode == "headwise":
+            attn_p += H * n_q
+        elif arch_cfg.gated_attn_mode == "elementwise":
+            attn_p += H * n_q * vhd
+        if arch_cfg.use_value_res:
+            vk = "swa" if is_swa else "full"
+            if vk not in seen_vres_kinds:
+                seen_vres_kinds.add(vk)
+            else:
+                attn_p += n_kv
         norm_p = 2 * H
-        mhc_p = 0
+        extra_p = 0
         if arch_cfg.use_mhc:
             n = arch_cfg.mhc_n
             # phi + 3 alpha + b_pre + b_post + b_res per sublayer (x2)
-            mhc_p = 2 * ((n * H) * (2 * n + n * n) + 3 + 2 * n + n * n)
+            extra_p += 2 * ((n * H) * (2 * n + n * n) + 3 + 2 * n + n * n)
+        if arch_cfg.use_attnres:
+            # attn_res_attn (skip on idx==0) + attn_res_ffn
+            extra_p += (2 * H if idx >= 1 else 0) + 2 * H
+        if arch_cfg.use_canon:
+            extra_p += 2 * H * arch_cfg.canon_kernel
         if idx < first_k:
             mlp_p = 3 * H * I_dense
-            return attn_p + norm_p + mhc_p + mlp_p
+            return attn_p + norm_p + extra_p + mlp_p
         gate_p = H * n_routed + n_routed
         routed_act = (3 * H * I_moe) * top_k
         shared_p = 3 * H * I_shared
-        return attn_p + norm_p + mhc_p + gate_p + routed_act + shared_p
+        return attn_p + norm_p + extra_p + gate_p + routed_act + shared_p
 
     if arch_cfg.loop_mode == "none":
         eff_phys = list(range(num_layers))
@@ -110,13 +127,20 @@ def _compute_n_act_for_stage(
         eff_phys = list(range(c0)) + list(range(c0, c1)) * loop_r + list(range(c1, num_layers))
 
     layers_act = sum(_one_layer(i) for i in eff_phys)
+    attnres_final_p = (2 * H) if arch_cfg.use_attnres else 0
     engram_act = 0
     if arch_cfg.use_engram:
         n_sites = len(arch_cfg.engram_layers)
         d_e = (arch_cfg.engram_heads_2g + arch_cfg.engram_heads_3g) * arch_cfg.engram_head_dim
         mhc_n = arch_cfg.mhc_n if arch_cfg.use_mhc else 1
         engram_act = n_sites * (d_e * mhc_n * H + d_e * H + 3 * H + H * arch_cfg.engram_conv_kernel)
-    return int(layers_act + H + engram_act)
+    mtp_act = 0
+    if arch_cfg.use_mtp:
+        n_q, n_kv = d["num_attention_heads"], d["num_key_value_heads"]
+        hd, vhd = d["head_dim"], d["v_head_dim"]
+        mtp_attn = H * (n_q * hd + n_kv * hd + n_kv * vhd + n_q * vhd) + 2 * hd + n_q
+        mtp_act = (3 * H) + (2 * H * H) + mtp_attn + (2 * H) + (3 * H * I_dense)
+    return int(layers_act + H + attnres_final_p + engram_act + mtp_act)
 
 
 def compute_wsd_lr(
@@ -181,6 +205,14 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--engram-head-dim", type=int, default=64)
     p.add_argument("--loop-mode", choices=["none", "iso_r2", "grow_r1_to_r2"], default="none")
     p.add_argument("--use-infigrow", action="store_true")
+    p.add_argument("--use-attnres", action="store_true")
+    p.add_argument("--attnres-block-size", type=int, default=2)
+    p.add_argument("--gated-attn-mode", choices=["none", "headwise", "elementwise"], default="none")
+    p.add_argument("--use-canon", action="store_true")
+    p.add_argument("--canon-kernel", type=int, default=4)
+    p.add_argument("--use-value-res", action="store_true")
+    p.add_argument("--use-mtp", action="store_true")
+    p.add_argument("--mtp-loss-weight", type=float, default=0.3)
 
     # Eval / logging
     p.add_argument("--eval-batches", type=int, default=64)
@@ -231,6 +263,14 @@ def main() -> None:
         loop_mode=str(args.loop_mode),
         loop_repeats=2 if args.loop_mode == "iso_r2" else 1,
         loop_max_repeats=2,
+        use_attnres=bool(args.use_attnres),
+        attnres_block_size=int(args.attnres_block_size),
+        gated_attn_mode=str(args.gated_attn_mode),
+        use_canon=bool(args.use_canon),
+        canon_kernel=int(args.canon_kernel),
+        use_value_res=bool(args.use_value_res),
+        use_mtp=bool(args.use_mtp),
+        mtp_loss_weight=float(args.mtp_loss_weight),
     )
 
     # Build exact Iso-FLOPs stage plan
@@ -340,6 +380,9 @@ def main() -> None:
     )
 
     init_p_stats = count_arch_params(model)
+    assert init_p_stats["active_non_embed"] == stages[0]["n_act"], (
+        f"Exact Iso-FLOPs n_act mismatch: model={init_p_stats['active_non_embed']} vs calc={stages[0]['n_act']}"
+    )
     opt_summary = opt.param_group_summary()
     print(
         f"[INIT:{args.arm_name}] preset={args.preset} N_act_base={n_act_baseline/1e6:.2f}M "
@@ -372,6 +415,7 @@ def main() -> None:
         device=device,
         committed_cursors_path=None,
         queue_depth=6,
+        extra_future_tokens=1 if args.use_mtp else 0,
     )
     sampler.start()
 
@@ -472,6 +516,7 @@ def main() -> None:
 
             ce_acc = torch.zeros((), dtype=torch.float32, device=device)
             zl_acc = torch.zeros((), dtype=torch.float32, device=device)
+            mtp_acc = torch.zeros((), dtype=torch.float32, device=device)
 
             is_loop = arch_cfg.loop_mode != "none"
             if is_loop:
@@ -491,14 +536,21 @@ def main() -> None:
                 step_counts = [torch.zeros(m.num_experts, dtype=torch.float32, device=device) for m in moe_layers]
 
             for _ in range(args.ga):
-                x, y = sampler.next_batch()
-                out = model(input_ids=x, labels=y, use_cache=False)
+                if args.use_mtp:
+                    x, y, y_mtp = sampler.next_batch()
+                    out = model(input_ids=x, labels=y, labels_mtp=y_mtp, use_cache=False)
+                else:
+                    x, y = sampler.next_batch()
+                    out = model(input_ids=x, labels=y, use_cache=False)
                 loss = out.loss / args.ga
                 ce_mb = getattr(model, "_last_ce_loss", None)
                 ce_acc.add_((ce_mb if ce_mb is not None else out.loss.detach().float()) / args.ga)
                 zl_mb = getattr(model, "_last_z_loss", None)
                 if zl_mb is not None:
                     zl_acc.add_(zl_mb / args.ga)
+                mtp_mb = getattr(model, "_last_mtp_ce_loss", None)
+                if mtp_mb is not None:
+                    mtp_acc.add_(mtp_mb / args.ga)
                 loss.backward()
 
                 if is_loop:
@@ -607,10 +659,20 @@ def main() -> None:
                     extra_s = ""
                     if "mhc_diag_mean" in arch_tel:
                         extra_s += f" mhc_d={arch_tel['mhc_diag_mean']:.3f}/e={arch_tel['mhc_sk_err_max']:.1e}"
+                    if "ar_last_w" in arch_tel:
+                        extra_s += f" ar_w={arch_tel['ar_last_w']:.3f}"
+                    if "attn_gate_mean" in arch_tel:
+                        extra_s += f" ag={arch_tel['attn_gate_mean']:.3f}"
+                    if "vres_lam_mean" in arch_tel:
+                        extra_s += f" vr={arch_tel['vres_lam_mean']:.3f}"
                     if "engram_gate_mean" in arch_tel:
                         extra_s += f" eng_g={arch_tel['engram_gate_mean']:.3f}±{arch_tel['engram_gate_std']:.3f}"
                     if "loop_inject_alpha" in arch_tel:
                         extra_s += f" la={arch_tel['loop_inject_alpha']:.3f}"
+                    if args.use_mtp:
+                        mtp_v = float(mtp_acc.item())
+                        rec["mtp_loss"] = mtp_v
+                        extra_s += f" mtp={mtp_v:.3f}"
                     print(
                         f"[{args.arm_name}:S{cur_stage['stage_id']}] step={step:05d}/{total_steps} "
                         f"tok={tokens_seen/1e6:6.1f}M flop={100*rec['flop_frac']:5.1f}% | "

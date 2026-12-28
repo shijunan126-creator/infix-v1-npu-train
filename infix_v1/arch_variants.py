@@ -32,7 +32,13 @@ except Exception:
     torch_npu = None
 
 from .configuration_infix_v1 import InfixV1Config
-from .fast_npu import FastNPUConfig, extract_qkv_sizes_map, patch_infix_fast_npu
+from .fast_npu import (
+    FastNPUConfig,
+    extract_qkv_sizes_map,
+    fast_rms_norm_forward,
+    patch_infix_fast_npu,
+    patch_layer_fast_npu,
+)
 from .growth import (
     LAYER_MAP_6_TO_10,
     STACKED_DEST_LAYERS_6_TO_10,
@@ -41,6 +47,8 @@ from .growth import (
 )
 from .modeling_infix_v1 import (
     BaseModelOutputWithPast,
+    InfixV1Attention,
+    InfixV1DecoderLayer,
     InfixV1ForCausalLM,
     InfixV1MoELinear,
     InfixV1RMSNorm,
@@ -92,6 +100,17 @@ class ArchConfig:
     loop_max_repeats: int = 2
     loop_core_start: int = 1
     loop_core_end: int = 5  # exclusive
+
+    # Phase 3A frontier open-source mechanisms
+    use_attnres: bool = False  # Kimi Block AttnRes (mutually exclusive with use_mhc)
+    attnres_block_size: int = 2
+    gated_attn_mode: str = "none"  # "none" | "headwise" | "elementwise"
+    use_canon: bool = False  # Meta FAIR Canon-A / Canon-C
+    canon_kernel: int = 4
+    use_value_res: bool = False  # ResFormer / SATFormer value residual
+    vres_logit_init: float = -2.2  # sigmoid(-2.2) ~= 0.10
+    use_mtp: bool = False  # DeepSeek-V3 sequential MTP (depth 1, k=2)
+    mtp_loss_weight: float = 0.3
 
 
 def build_canonical_vocab_lut(
@@ -373,6 +392,95 @@ class EngramModule(nn.Module):
 
 
 # ──────────────────────────────────────────────────────────────────────────
+# 2b. Phase 3A Frontier Modules: Block AttnRes, Canon Layers, MTP
+# ──────────────────────────────────────────────────────────────────────────
+class BlockAttnResOp(nn.Module):
+    """Kimi Block AttnRes: depth-wise softmax attention over block partial sums."""
+
+    def __init__(self, hidden_size: int, rms_norm_eps: float = 1e-5) -> None:
+        super().__init__()
+        self.norm = InfixV1RMSNorm(int(hidden_size), eps=rms_norm_eps)
+        self.w_q = nn.Parameter(torch.zeros(int(hidden_size), dtype=torch.float32))
+        self.record_telemetry: bool = True
+        self.last_src_last_w: Optional[torch.Tensor] = None
+
+    def forward(self, sources: list[torch.Tensor]) -> torch.Tensor:
+        if len(sources) == 1:
+            return sources[0]
+        V = torch.stack(sources, dim=0)  # [M, B, S, C]
+        K = self.norm(V)
+        wq = self.w_q.to(K.dtype).unsqueeze(0)
+        logits = F.linear(K, wq).squeeze(-1).float()  # [M, B, S]
+        alpha = F.softmax(logits, dim=0)
+        if self.record_telemetry:
+            with torch.no_grad():
+                self.last_src_last_w = alpha[-1].detach().mean()
+        return (alpha.to(V.dtype).unsqueeze(-1) * V).sum(dim=0)
+
+
+class CanonLayer(nn.Module):
+    """Meta FAIR Canon layer: zero-initialized causal 1D depthwise residual mixer."""
+
+    def __init__(self, hidden_size: int, kernel_size: int = 4) -> None:
+        super().__init__()
+        self.hidden_size = int(hidden_size)
+        self.kernel_size = int(kernel_size)
+        self.conv = nn.Conv1d(
+            self.hidden_size,
+            self.hidden_size,
+            kernel_size=self.kernel_size,
+            groups=self.hidden_size,
+            bias=False,
+        )
+        nn.init.zeros_(self.conv.weight)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        xt = x.transpose(1, 2)
+        xp = F.pad(xt, (self.kernel_size - 1, 0))
+        wc = self.conv.weight if self.conv.weight.dtype == xp.dtype else self.conv.weight.to(xp.dtype)
+        y = F.conv1d(xp, wc, bias=None, groups=self.hidden_size).transpose(1, 2)
+        return x + y
+
+
+class MTPModule(nn.Module):
+    """DeepSeek-V3 sequential Multi-Token Prediction block (depth=1, shares embed/lm_head)."""
+
+    def __init__(self, base_cfg: InfixV1Config, loss_weight: float = 0.3) -> None:
+        super().__init__()
+        import copy
+        mtp_cfg = copy.deepcopy(base_cfg)
+        mtp_cfg.num_hidden_layers = 1
+        mtp_cfg.first_k_dense_replace = 1
+        mtp_cfg.layer_types = ["full_attention"]
+        mtp_cfg.swiglu_limits = [0.0]
+        mtp_cfg.swiglu_limits_shared = [0.0]
+        mtp_cfg._attn_implementation = base_cfg._attn_implementation
+
+        C = int(base_cfg.hidden_size)
+        eps = float(base_cfg.rms_norm_eps)
+        self.loss_weight = float(loss_weight)
+        self.norm_h = InfixV1RMSNorm(C, eps=eps)
+        self.norm_e = InfixV1RMSNorm(C, eps=eps)
+        self.proj = nn.Linear(2 * C, C, bias=False)
+        nn.init.normal_(self.proj.weight, mean=0.0, std=0.006)
+        self.layer = InfixV1DecoderLayer(mtp_cfg, layer_idx=0)
+        self.norm_out = InfixV1RMSNorm(C, eps=eps)
+
+    def forward(
+        self,
+        h_main: torch.Tensor,
+        next_token_ids: torch.Tensor,
+        embed_tokens: nn.Embedding,
+    ) -> torch.Tensor:
+        e_next = embed_tokens(next_token_ids)
+        cat = torch.cat([self.norm_h(h_main), self.norm_e(e_next)], dim=-1)
+        wp = self.proj.weight if self.proj.weight.dtype == cat.dtype else self.proj.weight.to(cat.dtype)
+        x = F.linear(cat, wp)
+        x = self.layer(x, attention_mask=None, past_key_value=None)
+        return self.norm_out(x)
+
+
+# ──────────────────────────────────────────────────────────────────────────
 # 3. Guard, Dtype Cast, Attachment & Patched Model Forward
 # ──────────────────────────────────────────────────────────────────────────
 def cast_arch_variants_dtype(model: nn.Module, dtype: torch.dtype = torch.bfloat16) -> nn.Module:
@@ -382,6 +490,8 @@ def cast_arch_variants_dtype(model: nn.Module, dtype: torch.dtype = torch.bfloat
             (".mhc_" in name and ("alpha_" in name or "b_pre" in name or "b_post" in name or "b_res" in name))
             or name.endswith(".loop_inject_alpha")
             or name.endswith(".router_bias_per_loop")
+            or ("attn_res" in name and name.endswith(".w_q"))
+            or name.endswith(".vres_logit")
         ):
             p.data = p.data.to(torch.float32)
     return model
@@ -397,6 +507,8 @@ def verify_arch_fp32_guard(model: nn.Module) -> None:
             or name.endswith(".self_attn.softmax_offset")
             or name.endswith(".loop_inject_alpha")
             or (".mhc_" in name and ("alpha_" in name or "b_pre" in name or "b_post" in name or "b_res" in name))
+            or ("attn_res" in name and name.endswith(".w_q"))
+            or name.endswith(".vres_logit")
         )
         if must_fp32 and p.dtype != torch.float32:
             bad.append((name, str(p.dtype)))
@@ -413,28 +525,10 @@ def _effective_engram_layers(num_layers: int, cfg_layers: tuple[int, ...], loop_
     return tuple(int(i) for i in cfg_layers if int(i) < num_layers)
 
 
-def _run_layer_with_optional_mhc(
-    layer,
-    h: torch.Tensor,
-    use_mhc: bool,
-    position_ids: Optional[torch.Tensor] = None,
-    cache_position: Optional[torch.Tensor] = None,
-    **kwargs,
-) -> torch.Tensor:
-    if not use_mhc:
-        return layer(
-            h,
-            attention_mask=None,
-            position_ids=position_ids,
-            past_key_value=None,
-            cache_position=cache_position,
-            position_embeddings=None,
-            **kwargs,
-        )
-
-    H_pre, H_post, H_res = layer.mhc_attn.compute_H(h)
-    x_in = layer.mhc_attn.mix_in(h, H_pre)
+def _apply_layer_attn(layer, x_in: torch.Tensor, position_ids, cache_position, **kwargs) -> torch.Tensor:
     attn_in = layer.input_layernorm(x_in)
+    if hasattr(layer, "canon_a"):
+        attn_in = layer.canon_a(attn_in)
     attn_out, _ = layer.self_attn(
         hidden_states=attn_in,
         attention_mask=None,
@@ -444,15 +538,39 @@ def _run_layer_with_optional_mhc(
         cache_position=cache_position,
         **kwargs,
     )
+    return attn_out
+
+
+def _apply_layer_ffn(layer, x_in: torch.Tensor) -> torch.Tensor:
+    ffn_in = layer.post_attention_layernorm(x_in)
+    if hasattr(layer, "canon_c"):
+        ffn_in = layer.canon_c(ffn_in)
+    if layer.is_moe_layer:
+        return layer.moe(ffn_in) + layer.share_expert(ffn_in)
+    return layer.mlp(ffn_in)
+
+
+def _run_layer_with_optional_mhc(
+    layer,
+    h: torch.Tensor,
+    use_mhc: bool,
+    position_ids: Optional[torch.Tensor] = None,
+    cache_position: Optional[torch.Tensor] = None,
+    **kwargs,
+) -> torch.Tensor:
+    if not use_mhc:
+        h = h + _apply_layer_attn(layer, h, position_ids, cache_position, **kwargs)
+        h = h + _apply_layer_ffn(layer, h)
+        return h
+
+    H_pre, H_post, H_res = layer.mhc_attn.compute_H(h)
+    x_in = layer.mhc_attn.mix_in(h, H_pre)
+    attn_out = _apply_layer_attn(layer, x_in, position_ids, cache_position, **kwargs)
     h = layer.mhc_attn.mix_out(h, attn_out, H_res, H_post)
 
     H_pre, H_post, H_res = layer.mhc_ffn.compute_H(h)
     x_in = layer.mhc_ffn.mix_in(h, H_pre)
-    ffn_in = layer.post_attention_layernorm(x_in)
-    if layer.is_moe_layer:
-        ffn_out = layer.moe(ffn_in) + layer.share_expert(ffn_in)
-    else:
-        ffn_out = layer.mlp(ffn_in)
+    ffn_out = _apply_layer_ffn(layer, x_in)
     h = layer.mhc_ffn.mix_out(h, ffn_out, H_res, H_post)
     return h
 
@@ -475,6 +593,9 @@ def apply_arch_variants(
     inner._arch_cfg = arch_cfg
 
     # 1. mHC sublayers
+    if arch_cfg.use_mhc and arch_cfg.use_attnres:
+        raise ValueError("use_mhc and use_attnres are mutually exclusive")
+
     if arch_cfg.use_mhc:
         n_s = int(arch_cfg.mhc_n)
         sk_iters = int(arch_cfg.mhc_sinkhorn_iters)
@@ -487,6 +608,72 @@ def apply_arch_variants(
                 layer.mhc_ffn = MHCSublayer(
                     hidden_size, n_s, sk_iters, arch_cfg.mhc_alpha_init, sublayer_idx=2 * i + 1
                 ).to(device=device, dtype=torch.bfloat16)
+
+    # 1b. Kimi Block AttnRes
+    if arch_cfg.use_attnres:
+        rms_eps = float(cfg.rms_norm_eps)
+        for i, layer in enumerate(inner.layers):
+            if i >= 1 and not hasattr(layer, "attn_res_attn"):
+                layer.attn_res_attn = BlockAttnResOp(hidden_size, rms_eps).to(device=device, dtype=torch.bfloat16)
+                layer.attn_res_attn.norm.forward = types.MethodType(fast_rms_norm_forward, layer.attn_res_attn.norm)
+            if not hasattr(layer, "attn_res_ffn"):
+                layer.attn_res_ffn = BlockAttnResOp(hidden_size, rms_eps).to(device=device, dtype=torch.bfloat16)
+                layer.attn_res_ffn.norm.forward = types.MethodType(fast_rms_norm_forward, layer.attn_res_ffn.norm)
+        if not hasattr(inner, "attn_res_final"):
+            inner.attn_res_final = BlockAttnResOp(hidden_size, rms_eps).to(device=device, dtype=torch.bfloat16)
+            inner.attn_res_final.norm.forward = types.MethodType(fast_rms_norm_forward, inner.attn_res_final.norm)
+
+    # 1c. Qwen3-Next Gated Attention (G1 post-SDPA sigmoid gate)
+    if arch_cfg.gated_attn_mode != "none":
+        for layer in inner.layers:
+            attn = layer.self_attn
+            if not hasattr(attn, "g_proj"):
+                if arch_cfg.gated_attn_mode == "headwise":
+                    g_out = int(attn.num_attention_heads)
+                elif arch_cfg.gated_attn_mode == "elementwise":
+                    g_out = int(attn.num_attention_heads * attn.v_head_dim)
+                else:
+                    raise ValueError(f"Unsupported gated_attn_mode={arch_cfg.gated_attn_mode!r}")
+                gp = nn.Linear(hidden_size, g_out, bias=False).to(device=device, dtype=torch.bfloat16)
+                nn.init.normal_(gp.weight, mean=0.0, std=0.006)
+                attn.g_proj = gp
+                attn._gated_attn_mode = str(arch_cfg.gated_attn_mode)
+                attn.record_telemetry = True
+                attn.last_attn_gate_mean = None
+
+    # 1d. Meta FAIR Canon-A / Canon-C layers
+    if arch_cfg.use_canon:
+        for layer in inner.layers:
+            if not hasattr(layer, "canon_a"):
+                layer.canon_a = CanonLayer(hidden_size, arch_cfg.canon_kernel).to(device=device, dtype=torch.bfloat16)
+            if not hasattr(layer, "canon_c"):
+                layer.canon_c = CanonLayer(hidden_size, arch_cfg.canon_kernel).to(device=device, dtype=torch.bfloat16)
+
+    # 1e. Value Residual (separate first-Full & first-SWA anchors)
+    if arch_cfg.use_value_res:
+        seen_kinds: set[str] = set()
+        for layer in inner.layers:
+            attn = layer.self_attn
+            vk = "swa" if attn.is_sliding else "full"
+            if vk not in seen_kinds:
+                seen_kinds.add(vk)
+                continue
+            if not hasattr(attn, "vres_logit"):
+                attn.vres_logit = nn.Parameter(
+                    torch.full((attn.num_key_value_heads,), float(arch_cfg.vres_logit_init), device=device, dtype=torch.float32)
+                )
+                attn.record_telemetry = True
+                attn.last_vres_lam = None
+
+    # 1f. DeepSeek-V3 Sequential MTP (depth=1)
+    if arch_cfg.use_mtp and not hasattr(model, "mtp_module"):
+        mtp = MTPModule(cfg, loss_weight=arch_cfg.mtp_loss_weight).to(device=device, dtype=torch.bfloat16)
+        fast_cfg = getattr(model, "_fast_npu_cfg", None)
+        if fast_cfg is not None:
+            for nm in (mtp.norm_h, mtp.norm_e, mtp.norm_out):
+                nm.forward = types.MethodType(fast_rms_norm_forward, nm)
+            patch_layer_fast_npu(mtp.layer, fast_cfg)
+        model.mtp_module = mtp
 
     # 2. Engram conditional N-gram memory
     if arch_cfg.use_engram:
@@ -548,7 +735,15 @@ def apply_arch_variants(
     verify_arch_fp32_guard(model)
 
     # Patch inner model forward (only if any variant is active)
-    if arch_cfg.use_mhc or arch_cfg.use_engram or arch_cfg.loop_mode != "none":
+    need_inner_patch = (
+        arch_cfg.use_mhc
+        or arch_cfg.use_engram
+        or arch_cfg.loop_mode != "none"
+        or arch_cfg.use_attnres
+        or arch_cfg.use_canon
+        or arch_cfg.use_value_res
+    )
+    if need_inner_patch:
         def _arch_model_forward(
             self,
             input_ids: Optional[torch.LongTensor] = None,
@@ -566,6 +761,8 @@ def apply_arch_variants(
             h = inputs_embeds
             if acfg.use_mhc:
                 h = h.unsqueeze(2).expand(-1, -1, acfg.mhc_n, -1).contiguous()
+
+            vres_cache: Optional[dict] = {} if acfg.use_value_res else None
 
             # Build execution plan: list of (phys_idx, loop_r, eff_idx)
             if acfg.loop_mode == "none":
@@ -585,6 +782,36 @@ def apply_arch_variants(
 
             engrams = self.engram_modules
             prelude_out: Optional[torch.Tensor] = None
+
+            if acfg.use_attnres:
+                blocks: list[torch.Tensor] = [h]
+                partial: Optional[torch.Tensor] = None
+                bs_blk = max(1, int(acfg.attnres_block_size))
+                for step_i, (phys_idx, loop_r, eff_idx) in enumerate(exec_plan):
+                    layer = self.layers[phys_idx]
+                    srcs = blocks if partial is None else (blocks + [partial])
+                    h_in = layer.attn_res_attn(srcs) if hasattr(layer, "attn_res_attn") else srcs[-1]
+                    if acfg.use_engram and engrams is not None and str(eff_idx) in engrams:
+                        eng_out = engrams[str(eff_idx)](h_in, input_ids)
+                        h_in = h_in + eng_out
+                        partial = eng_out if partial is None else (partial + eng_out)
+                    d_attn = _apply_layer_attn(
+                        layer, h_in, position_ids, cache_position, vres_cache=vres_cache, **kwargs
+                    )
+                    partial = d_attn if partial is None else (partial + d_attn)
+
+                    srcs = blocks + [partial]
+                    h_in = layer.attn_res_ffn(srcs)
+                    d_ffn = _apply_layer_ffn(layer, h_in)
+                    partial = partial + d_ffn
+
+                    if (step_i + 1) % bs_blk == 0:
+                        blocks.append(partial)
+                        partial = None
+                final_srcs = blocks if partial is None else (blocks + [partial])
+                h = self.attn_res_final(final_srcs)
+                h = self.norm(h)
+                return BaseModelOutputWithPast(last_hidden_state=h, past_key_values=None)
 
             for phys_idx, loop_r, eff_idx in exec_plan:
                 layer = self.layers[phys_idx]
@@ -625,6 +852,7 @@ def apply_arch_variants(
                         use_mhc=acfg.use_mhc,
                         position_ids=position_ids,
                         cache_position=cache_position,
+                        vres_cache=vres_cache,
                         **kwargs,
                     )
                 finally:
@@ -667,11 +895,10 @@ def _layer_active_params(layer, num_experts: int, top_k: int) -> int:
     attn_p = sum(p.numel() for p in layer.self_attn.parameters())
     norm_p = sum(p.numel() for p in layer.input_layernorm.parameters())
     norm_p += sum(p.numel() for p in layer.post_attention_layernorm.parameters())
-    mhc_p = 0
-    if hasattr(layer, "mhc_attn"):
-        mhc_p += sum(p.numel() for p in layer.mhc_attn.parameters())
-    if hasattr(layer, "mhc_ffn"):
-        mhc_p += sum(p.numel() for p in layer.mhc_ffn.parameters())
+    extra_p = 0
+    for attr in ("mhc_attn", "mhc_ffn", "attn_res_attn", "attn_res_ffn", "canon_a", "canon_c"):
+        if hasattr(layer, attr):
+            extra_p += sum(p.numel() for p in getattr(layer, attr).parameters())
     if layer.is_moe_layer:
         moe = layer.moe
         gate_p = moe.gate.weight.numel()
@@ -683,10 +910,10 @@ def _layer_active_params(layer, num_experts: int, top_k: int) -> int:
             routed_tot = moe.gate_proj.weight.numel() + moe.up_proj.weight.numel() + moe.down_proj.weight.numel()
         routed_act = routed_tot * int(top_k) // int(num_experts)
         shared_p = sum(p.numel() for p in layer.share_expert.parameters())
-        return attn_p + norm_p + mhc_p + gate_p + routed_act + shared_p
+        return attn_p + norm_p + extra_p + gate_p + routed_act + shared_p
     else:
         dense_p = sum(p.numel() for p in layer.mlp.parameters())
-        return attn_p + norm_p + mhc_p + dense_p
+        return attn_p + norm_p + extra_p + dense_p
 
 
 def count_arch_params(model: InfixV1ForCausalLM) -> dict[str, Any]:
@@ -713,9 +940,13 @@ def count_arch_params(model: InfixV1ForCausalLM) -> dict[str, Any]:
         for i in exec_phys
     )
 
-    mhc_params = sum(
-        p.numel() for n, p in model.named_parameters() if ".mhc_" in n
-    )
+    mhc_params = sum(p.numel() for n, p in model.named_parameters() if ".mhc_" in n)
+    attnres_params = sum(p.numel() for n, p in model.named_parameters() if "attn_res" in n)
+    attnres_final_p = sum(p.numel() for p in inner.attn_res_final.parameters()) if hasattr(inner, "attn_res_final") else 0
+    canon_params = sum(p.numel() for n, p in model.named_parameters() if ".canon_" in n)
+    vres_params = sum(p.numel() for n, p in model.named_parameters() if n.endswith(".vres_logit"))
+    mtp_params = sum(p.numel() for p in model.mtp_module.parameters()) if hasattr(model, "mtp_module") else 0
+
     engram_table_params = 0
     engram_active_params = 0
     if getattr(inner, "engram_modules", None) is not None:
@@ -725,7 +956,7 @@ def count_arch_params(model: InfixV1ForCausalLM) -> dict[str, Any]:
             engram_active_params += sum(p.numel() for p in eng.parameters()) - t_p
 
     loop_params = sum(p.numel() for n, p in model.named_parameters() if "loop_" in n or "router_bias_per_loop" in n)
-    active_non_embed = eff_layers_active + norm_params + engram_active_params
+    active_non_embed = eff_layers_active + norm_params + attnres_final_p + engram_active_params + mtp_params
 
     return {
         "total_params": int(total_params),
@@ -735,6 +966,10 @@ def count_arch_params(model: InfixV1ForCausalLM) -> dict[str, Any]:
         "physical_layers": int(len(inner.layers)),
         "loop_repeats": int(getattr(inner, "_loop_repeats", 1)),
         "mhc_params": int(mhc_params),
+        "attnres_params": int(attnres_params),
+        "canon_params": int(canon_params),
+        "vres_params": int(vres_params),
+        "mtp_params": int(mtp_params),
         "engram_table_params": int(engram_table_params),
         "engram_active_params": int(engram_active_params),
         "loop_params": int(loop_params),
@@ -744,11 +979,12 @@ def count_arch_params(model: InfixV1ForCausalLM) -> dict[str, Any]:
 
 
 def set_arch_telemetry_enabled(model: nn.Module, enabled: bool) -> None:
-    """Toggle detached diagnostic telemetry kernels on MHCSublayer and EngramModule."""
+    """Toggle detached diagnostic telemetry kernels on arch variant modules."""
     flag = bool(enabled)
     for mod in model.modules():
-        if isinstance(mod, (MHCSublayer, EngramModule)):
-            mod.record_telemetry = flag
+        if isinstance(mod, (MHCSublayer, EngramModule, BlockAttnResOp, InfixV1Attention)):
+            if hasattr(mod, "record_telemetry"):
+                mod.record_telemetry = flag
 
 
 def collect_arch_telemetry(model: InfixV1ForCausalLM) -> dict[str, float]:
@@ -766,6 +1002,21 @@ def collect_arch_telemetry(model: InfixV1ForCausalLM) -> dict[str, float]:
         if diags:
             out["mhc_diag_mean"] = sum(diags) / len(diags)
             out["mhc_sk_err_max"] = max(errs)
+    if acfg.use_attnres:
+        ws = []
+        for mod in inner.modules():
+            if isinstance(mod, BlockAttnResOp) and mod.last_src_last_w is not None:
+                ws.append(float(mod.last_src_last_w.item()))
+        if ws:
+            out["ar_last_w"] = sum(ws) / len(ws)
+    if acfg.gated_attn_mode != "none":
+        gs = [float(l.self_attn.last_attn_gate_mean.item()) for l in inner.layers if getattr(l.self_attn, "last_attn_gate_mean", None) is not None]
+        if gs:
+            out["attn_gate_mean"] = sum(gs) / len(gs)
+    if acfg.use_value_res:
+        ls = [float(l.self_attn.last_vres_lam.item()) for l in inner.layers if getattr(l.self_attn, "last_vres_lam", None) is not None]
+        if ls:
+            out["vres_lam_mean"] = sum(ls) / len(ls)
     if acfg.use_engram and getattr(inner, "engram_modules", None) is not None:
         gms, gss = [], []
         for eng in inner.engram_modules.values():
@@ -915,18 +1166,29 @@ def grow_depth_stack_patched(
     old_params = dict(old_model.named_parameters())
     new_params = dict(new_model.named_parameters())
 
-    # 1. Global params
-    for key in ("model.embed_tokens.weight", "model.norm.weight", "lm_head.weight"):
+    # 1. Global params (+ optional attn_res_final & mtp_module)
+    global_keys = ["model.embed_tokens.weight", "model.norm.weight", "lm_head.weight"]
+    for nk in new_params:
+        if nk.startswith("model.attn_res_final.") or nk.startswith("mtp_module."):
+            global_keys.append(nk)
+    for key in global_keys:
         new_params[key].data.copy_(old_params[key].data)
 
-    # 2. Layer params (including fused qkv/gate_up & optional mHC!)
+    # 2. Layer params (including fused qkv/gate_up, mHC, AttnRes, GatedAttn, Canon, VRes!)
+    # Note: on 6L->10L, dst_idx=5 (SWA) maps from src_idx=1 (first SWA on 6L, which has no vres_logit)
+    fresh_layer_keys: set[str] = set()
     for dst_idx, src_idx in enumerate(layer_map):
         old_p_dict = dict(old_model.model.layers[src_idx].named_parameters())
         new_p_dict = dict(new_model.model.layers[dst_idx].named_parameters())
-        assert set(old_p_dict.keys()) == set(new_p_dict.keys()), (
-            f"Param mismatch dst={dst_idx} vs src={src_idx}: {set(old_p_dict)^set(new_p_dict)}"
+        diff_new = set(new_p_dict.keys()) - set(old_p_dict.keys())
+        diff_old = set(old_p_dict.keys()) - set(new_p_dict.keys())
+        assert not diff_old and (not diff_new or diff_new == {"self_attn.vres_logit"}), (
+            f"Param mismatch dst={dst_idx} vs src={src_idx}: old_only={diff_old}, new_only={diff_new}"
         )
         for sub_name, new_p in new_p_dict.items():
+            if sub_name in diff_new:
+                fresh_layer_keys.add(f"model.layers.{dst_idx}.{sub_name}")
+                continue
             new_p.data.copy_(old_p_dict[sub_name].data)
 
     # 3. Engram params (remap 6L sites -> 10L sites by ordered position, e.g. "1"->"1", "4"->"5")
@@ -959,9 +1221,15 @@ def grow_depth_stack_patched(
 
     migrated: dict = {"muon_entries": {}, "muon_slabs": {}, "adamw_entries": {}}
 
-    # Globals
-    for key in ("model.embed_tokens.weight", "model.norm.weight", "lm_head.weight"):
-        migrated["adamw_entries"][key] = _mig_adamw(old_gstate["adamw_entries"][key], new_params[key], False)
+    # Globals (+ attn_res_final & mtp_module)
+    for key in global_keys:
+        if key in old_gstate["adamw_entries"]:
+            migrated["adamw_entries"][key] = _mig_adamw(old_gstate["adamw_entries"][key], new_params[key], False)
+        elif key in old_gstate["muon_entries"]:
+            migrated["muon_entries"][key] = _mig_muon(old_gstate["muon_entries"][key], new_params[key], False)
+    for (ok, st, sp), item in old_gstate["muon_slabs"].items():
+        if ok.startswith("mtp_module.") or ok.startswith("model.attn_res_final."):
+            migrated["muon_slabs"][(ok, st, sp)] = _mig_muon(item, new_params[ok][st:sp], False)
 
     # Layers
     for dst_idx, src_idx in enumerate(layer_map):
@@ -971,6 +1239,10 @@ def grow_depth_stack_patched(
 
         for nk in new_params:
             if not nk.startswith(new_pref):
+                continue
+            if nk in fresh_layer_keys:
+                m_f = new_params[nk].detach().float().clone()
+                migrated["adamw_entries"][nk] = ("adamw", m_f, torch.zeros_like(m_f), torch.zeros_like(m_f))
                 continue
             ok = old_pref + nk[len(new_pref) :]
             if ok in old_gstate["muon_entries"]:

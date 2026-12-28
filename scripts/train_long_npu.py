@@ -75,10 +75,12 @@ class StreamingMultiDomainPrefetcher:
         committed_cursors_path: Optional[Path] = None,
         queue_depth: int = 6,
         initial_state: Optional[dict] = None,
+        extra_future_tokens: int = 0,
     ) -> None:
         self.data_root = Path(data_root)
         self.seq_len = int(seq_len)
-        self.stride = self.seq_len + 1  # pre-shifted (x=[:-1], y=[1:])
+        self.extra_future_tokens = int(extra_future_tokens)
+        self.stride = self.seq_len + 1 + self.extra_future_tokens  # pre-shifted (x, y1[, y2...])
         self.mbs = int(mbs)
         self.base_weights = tuple(float(w) for w in base_weights)
         self.device = device
@@ -303,7 +305,14 @@ class StreamingMultiDomainPrefetcher:
                 continue
         torch.npu.current_stream(self.device).wait_event(ev)
         self.committed_state = snap
-        return gpu_t[:, :-1].contiguous(), gpu_t[:, 1:].contiguous()
+        if self.extra_future_tokens == 0:
+            return gpu_t[:, :-1].contiguous(), gpu_t[:, 1:].contiguous()
+        S = self.seq_len
+        return (
+            gpu_t[:, :S].contiguous(),
+            gpu_t[:, 1 : S + 1].contiguous(),
+            gpu_t[:, 2 : S + 2].contiguous(),
+        )
 
     def write_committed_cursors(self) -> None:
         if self.committed_cursors_path is None:

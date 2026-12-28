@@ -336,44 +336,63 @@ The initial v1 run (`mxfp8_full`, `lr_max=5.0e-4`, no `z-loss`, `101.2k tok/s`, 
 
 ### 4.8 Dual-Die Ascend 910C Iso-FLOPs & Iso-Wall-Clock Architecture Validation (`results_arch_a3/`)
 
-To identify the optimal architecture under **limited compute ("有限算力下的最优智能")**, we implemented composable, opt-in variants in [`infix_v1/arch_variants.py`](infix_v1/arch_variants.py) (leaving `modeling_infix_v1.py` intact) and ran **11 full Pure BF16 WSD experiments** using **dual-die pipelining on `A3_xabEA` (`2× Ascend910_9362`, `61.3 GiB HBM` per die, billed as `1× NPU`)** on a strictly disjoint `1.30B`-token 3-domain corpus (`FineWeb-Edu 55% / Wikipedia-EN 23% / FineMath-4+ 22%`, `val.bin` from shard `0`, `train` from shard `>= 1`, `FastBF16MasterMuon` + `FastNpuLinearCEZLoss` with `z-loss=1e-4`):
+To identify the optimal architecture under **limited compute ("有限算力下的最优智能")**, we implemented composable, opt-in variants in [`infix_v1/arch_variants.py`](infix_v1/arch_variants.py) (leaving `modeling_infix_v1.py` intact) and ran **19 full Pure BF16 WSD experiments** (`14` `s10` + `5` `md 1.03B`) using **dual-die pipelining on `A3_xabEA` (`2× Ascend910_9362`, `61.3 GiB HBM` per die, billed as `1× NPU`)** on a strictly disjoint `1.30B`-token 3-domain corpus (`FineWeb-Edu 55% / Wikipedia-EN 23% / FineMath-4+ 22%`, `val.bin` from shard `0`, `train` from shard `>= 1`, `FastBF16MasterMuon` + `FastNpuLinearCEZLoss` with `z-loss=1e-4`):
 
+**Phase 2 Core Mechanisms (8 `s10` + 3 `md` arms):**
 1. **`mHC` (DeepSeek Manifold-Constrained Hyper-Connections)**: `n=4` residual streams with dynamic+static gating (`npu_rms_norm` + BF16 Cube projection) and `K=10` FP32 Sinkhorn-Knopp Birkhoff polytope iterations.
 2. **`Engram` (DeepSeek Conditional N-gram Memory)**: deterministic NFKC+lower canonical vocab LUT (`129,280 → 101,160` IDs), strictly causal multi-head hashed `2-gram + 3-gram` embedding lookup (`50.34M` sparse params at layers `1, 5`, AdamW `wd=0, lr_mult=3.0`), RMSNormed Q/K gating, raw linear V projection (zero step-0 residual shock), and zero-initialized causal depthwise `Conv1d(k=4)`.
 3. **`Loop Transformer` (`Iso-R2` & `Loop-Growth R:1→2`)**: weight-shared recurrent core (`L0` dense Full + 4 unique MoE layers `[S,S,S,F]` looped `R=2` times + `L5` Full MoE) matching static 10L active FLOPs to the exact single parameter (`58,265,244 == 58,265,244` on `s10`), with learnable prelude injection (`loop_inject_alpha`) and per-loop `router_bias`.
 4. **Patched `InfiGrow` + `FastBF16MasterMuon`**: native growth state migration (`grow_topk`, `grow_experts_patched`, `grow_depth_stack_patched`) compatible with fused `qkv`/`gate_up`/`mHC`/`Engram` and `TritonClampedSwiGLU` (fixed 910C BiShengIR UB overflow via `BLOCK_D=min(128, ...)`).
 
-#### Stage 1: `s10` 8-Arm Controlled Iso-FLOPs Screen (`1.760e17` FLOPs, `FLOPs/Base = 1.0000`)
+**Phase 3 Frontier Open-Source Mechanisms (`+6` `s10` + `+2` `md` arms):**
+5. **`Block AttnRes` (Kimi, 2026.03, `block_size=2`)**: depth-wise softmax attention over block partial sums with RMSNorm keys and zero-init FP32 pseudo-query (`+30,720` params on `s10`, `0.05%` of active params).
+6. **`Gated Attention` (Qwen3-Next, NeurIPS 2025, `G1 Headwise`)**: post-SDPA per-head sigmoid gate suppressing attention sinks.
+7. **`Canon-A/C` (Meta FAIR) + `Value Residual` (`ResFormer`/`SATFormer`)**: zero-initialized causal depthwise `Conv1d(k=4)` pre-attention/pre-FFN mixers plus separate `full`/`swa` anchor value residual mixing (`sigmoid(-2.2) ≈ 0.10`).
+8. **`Sequential MTP` (DeepSeek-V3, `depth=1, k=2`)**: shared `embed_tokens`/`lm_head`, `mtp_weight=0.3`, pure NTP eval (extra `9.44M` active params billed honestly at Iso-FLOPs).
 
-![InfiX-V1 s10 8-Arm Iso-FLOPs Architecture Ablation](results_arch_a3/figures/s10_8arms.png)
+#### Stage 1: `s10` 14-Arm Controlled Iso-FLOPs Screen (`1.760e17` FLOPs, `FLOPs/Base = 1.0000`)
+
+![InfiX-V1 s10 14-Arm Iso-FLOPs Architecture Ablation](results_arch_a3/figures/s10_14arms.png)
 
 | Arm | Total / Act (M) | Tokens (M) | FLOPs/Base | Wall (h) | Tok/s | HBM (G) | Web | Know | Math | Comp Loss | ΔLoss | PPL |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `arm7_combo_infigrow_mhc_eng` | 631 / 63.7 | 565.8 | 1.0000 | 5.31 | 30,073 | 36.3 | 3.4709 | 3.4185 | 2.5088 | **3.13273** | **-0.10547** | **22.94** |
-| `arm8_combo_loopgrow_mhc_eng` | 466 / 63.7 | 552.9 | 0.9999 | 4.95 | 31,349 | 33.1 | 3.4910 | 3.4434 | 2.5426 | **3.15898** | **-0.07922** | **23.55** |
+| `arm14_grand_fast` | 627 / 60.0 | 608.0 | 1.0000 | 4.06 | 42,323 | 33.3 | 3.4670 | 3.4177 | 2.4951 | **3.12663** | **-0.11157** | **22.80** |
+| `arm13_grand_max` | 631 / 63.8 | 564.7 | 1.0000 | 5.28 | 30,130 | 37.2 | 3.4675 | 3.4192 | 2.5017 | **3.12948** | **-0.10872** | **22.86** |
+| `arm7_combo_infigrow_mhc_eng` | 631 / 63.7 | 565.8 | 1.0000 | 5.31 | 30,073 | 36.3 | 3.4709 | 3.4185 | 2.5088 | **3.13273** | **-0.10547** | 22.94 |
+| `arm8_combo_loopgrow_mhc_eng` | 466 / 63.7 | 552.9 | 0.9999 | 4.95 | 31,349 | 33.1 | 3.4910 | 3.4434 | 2.5426 | **3.15898** | **-0.07922** | 23.55 |
 | `arm2_mhc` | 577 / 59.7 | 490.9 | 1.0000 | 4.41 | 31,151 | 30.4 | 3.5193 | 3.4663 | 2.5728 | **3.18612** | **-0.05208** | 24.19 |
 | `arm5_infigrow` | 575 / 58.3 | 632.1 | 1.0000 | 3.14 | 56,801 | 26.8 | 3.5312 | 3.4863 | 2.5779 | **3.19849** | **-0.03971** | 24.50 |
+| `arm9_block_attnres` | 575 / 58.3 | 503.1 | 1.0000 | 3.30 | 42,608 | 29.1 | 3.5366 | 3.4937 | 2.5852 | **3.20516** | **-0.03304** | 24.66 |
 | `arm6_loop_grow` | 411 / 58.3 | 615.1 | 1.0000 | 2.82 | 61,194 | 23.8 | 3.5459 | 3.5029 | 2.5875 | **3.21212** | **-0.02608** | 24.83 |
+| `arm11_canon_vres` | 575 / 58.3 | 502.8 | 1.0000 | 2.81 | 50,036 | 25.8 | 3.5554 | 3.5083 | 2.6110 | **3.22489** | **-0.01331** | 25.15 |
+| `arm12_mtp_d1` | 585 / 67.7 | 433.1 | 1.0000 | 3.51 | 34,521 | 26.4 | 3.5544 | 3.5127 | 2.6122 | **3.22644** | **-0.01176** | 25.19 |
 | `arm3_engram` | 627 / 59.8 | 490.0 | 1.0000 | 2.89 | 47,514 | 27.0 | 3.5603 | 3.5107 | 2.6130 | **3.22803** | **-0.01017** | 25.23 |
+| `arm10_gated_attn` | 575 / 58.3 | 502.7 | 1.0000 | 2.87 | 49,075 | 25.7 | 3.5623 | 3.5166 | 2.6127 | **3.23051** | **-0.00769** | 25.29 |
 | `arm1_baseline` | 575 / 58.3 | 503.3 | 1.0000 | 2.81 | 50,166 | 25.3 | 3.5693 | 3.5215 | 2.6238 | **3.23820** | +0.00000 | 25.49 |
 | `arm4_loop_iso` | 411 / 58.3 | 503.3 | 1.0000 | 2.53 | 55,553 | 23.8 | 3.5923 | 3.5503 | 2.6451 | **3.26257** | +0.02437 | 26.12 |
 
-- **Super-additive synergy**: `mHC` (`-0.05208`) + `Engram` (`-0.01017`) + `InfiGrow` (`-0.03971`) sum to `-0.10197`, while **`arm7` achieves `-0.10547` (`-0.00350` extra bonus, `-10.0%` PPL)**. At `60%` FLOPs (`3.36731`), `arm7` already beats `arm1_baseline` at `90%` pre-cooldown (`3.39893`).
+- **All 4 Phase 3A frontier mechanisms beat baseline at exact `1.0000×` FLOPs**:
+  - **`Block AttnRes`** (`+0.05%` active params) captures `63.4%` of `mHC`'s standalone gain (`-0.03304` vs `-0.05208`) at **`+36.8%` faster throughput** (`42.6k` vs `31.2k tok/s`) and **`-25%` wall-clock**.
+  - **`Canon-A/C + Value Residual`** achieves **`-0.01331`** at **literally zero wall-clock overhead** (`2.81h` vs `2.81h`, `50,036` vs `50,166 tok/s`, `+0.5 GiB` HBM), beating both `Engram` (`-0.01017`) and `Gated Attention` (`-0.00769`, `+2.1%` wall-clock).
+  - **`Sequential MTP (d=1, w=0.3)`** beats baseline (`-0.01176`) even with **`-14.0%` fewer training tokens** (`433.1M` vs `503.3M`), at `+24.9%` wall-clock (`3.51h`).
+- **At `s10` scale, `arm14_grand_fast` (zero `mHC`) wins on EVERY axis**: beats `arm13_grand_max` on all 3 domains (`3.12663` vs `3.12948`, `-0.00285`), runs **`+40.5%` faster** (`4.06h` vs `5.28h`), saves **`3.9 GiB` HBM**, and halves the `G3 (6L→10L)` depth-stacking shock (`+0.126` vs `+0.262`).
 - **`Loop-Growth` flips weight-sharing**: static `Loop-Iso` trails baseline by `+0.02437`, whereas **`Loop-Growth (R:1→2)` beats baseline by `-0.02608` at identical wall-clock (`2.82h` vs `2.81h`), `-28.5%` unique params, and `-1.5 GiB` HBM**.
 
-#### Stage 2: `md (1.03B)` 3-Arm Confirmation Showdown (`6.357e17` FLOPs, `FLOPs/Base = 1.0000`)
+#### Stage 2: `md (1.03B)` 5-Arm Confirmation Showdown (`6.357e17` FLOPs, `FLOPs/Base = 1.0000`)
 
-![InfiX-V1 md (1.03B) 3-Arm Iso-FLOPs Architecture Showdown](results_arch_a3/figures/md_3arms.png)
+![InfiX-V1 md (1.03B) 5-Arm Iso-FLOPs Architecture Showdown](results_arch_a3/figures/md_5arms.png)
 
 | Arm | Total / Act (M) | Tokens (M) | FLOPs/Base | Wall (h) | Tok/s | HBM (G) | Web | Know | Math | Comp Loss | ΔLoss | PPL |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `md3_combo_infigrow_mhc_eng` | 1091 / 138.8 | 948.5 | 1.0000 | 10.97 | 24,216 | 48.5 | 3.2808 | 3.2366 | 2.3173 | **2.94486** | **-0.09513** | **19.01** |
-| `md2_infigrow_engram` | 1086 / 133.7 | 992.9 | 1.0000 | 7.18 | 38,736 | 38.6 | 3.3350 | 3.2791 | 2.3718 | **2.99528** | **-0.04472** | **19.99** |
+| `md5_grand_max` | 1091 / 139.1 | 946.7 | 1.0000 | 11.80 | 22,483 | 49.9 | 3.2549 | 3.2075 | 2.2932 | **2.91854** | **-0.12146** | **18.51** |
+| `md3_combo_infigrow_mhc_eng` | 1091 / 138.8 | 948.5 | 1.0000 | 10.97 | 24,216 | 48.5 | 3.2808 | 3.2366 | 2.3173 | **2.94486** | **-0.09513** | 19.01 |
+| `md4_grand_fast` | 1086 / 134.0 | 990.5 | 1.0000 | 8.62 | 32,134 | 45.0 | 3.2991 | 3.2407 | 2.3315 | **2.95711** | **-0.08289** | **19.24** |
+| `md2_infigrow_engram` | 1086 / 133.7 | 992.9 | 1.0000 | 7.18 | 38,736 | 38.6 | 3.3350 | 3.2791 | 2.3718 | **2.99528** | **-0.04472** | 19.99 |
 | `md1_baseline` | 1033 / 131.6 | 805.3 | 1.0000 | 6.40 | 35,100 | 33.8 | 3.3733 | 3.3228 | 2.4240 | **3.04000** | +0.00000 | 20.91 |
 
-- **Two-regime recommendation for limited compute**:
-  - **Compute-bound / custom-kernel champion (`mHC + Engram + InfiGrow`)**: **`-0.09513` loss (`-9.1%` PPL) at `1.03B` scale** (largest gain in Math: **`-0.1067`**), scaling directly from `s10` (`-0.10547`). Worth fusing Sinkhorn + residual stream mixing in Ascend C / Triton to remove the Python-level mHC overhead.
-  - **Stock-PyTorch wall-clock-bound champion (`Engram + InfiGrow`)**: **`-0.04472` loss (`-4.4%` PPL) in only `+12.2%` wall-clock (`7.18h` vs `6.40h`)**, with higher average throughput (`38,736` vs `35,100 tok/s`) and modest HBM (`38.6 GiB`).
+- **Key scale-dependent discovery at `md (1.03B)`**:
+  - **Max-intelligence / compute-bound champion (`md5_grand_max`: `InfiGrow + mHC + Engram + Canon+VRes + GatedAttn`)**: slashes loss by **`-0.12146` (`ppl 20.91 → 18.51`, `-11.5%` PPL; Math `-0.1308 → 2.2932`)** and widens its gain over `md3` by **`8×`** vs `s10` (`-0.02632` vs `-0.00325`) at only `+7.6%` wall-clock (`11.80h` vs `10.97h`)! Adding `Canon+VRes + GatedAttn` feeds dramatically cleaner local & headwise representations into the 4-stream Birkhoff manifold as width scales up.
+  - **Stock-PyTorch wall-clock-bound champion (`md4_grand_fast`: `InfiGrow + Block AttnRes + Engram + Canon+VRes + GatedAttn`)**: slashes loss by **`-0.08289` (`ppl 19.24`, beating `md2` by `-0.03817`)** at **`+42.9%` faster throughput** (`32,134` vs `22,483 tok/s`), **`-3.18h` shorter wall-clock**, and **`-4.9 GiB` HBM** vs `md5_grand_max` — 100% pure stock PyTorch with zero custom kernels.
 
 ---
 
