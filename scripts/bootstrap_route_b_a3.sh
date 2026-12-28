@@ -51,7 +51,7 @@ for mod, pkg in [
     ("pyarrow", "pyarrow==18.1.0"),
     ("huggingface_hub", "huggingface_hub"),
     ("tokenizers", "tokenizers"),
-    ("transformers", "transformers"),
+    ("transformers", "transformers==4.56.2"),
 ]:
     try:
         importlib.import_module(mod)
