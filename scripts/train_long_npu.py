@@ -70,19 +70,24 @@ class StreamingMultiDomainPrefetcher:
         data_root: str | Path,
         seq_len: int,
         mbs: int,
-        base_weights: tuple[float, float, float],
+        base_weights: tuple[float, ...],
         device: torch.device,
         committed_cursors_path: Optional[Path] = None,
         queue_depth: int = 6,
         initial_state: Optional[dict] = None,
         extra_future_tokens: int = 0,
+        domains: tuple[str, ...] = DOMAINS,
     ) -> None:
         self.data_root = Path(data_root)
+        self.domains = tuple(domains)
         self.seq_len = int(seq_len)
         self.extra_future_tokens = int(extra_future_tokens)
         self.stride = self.seq_len + 1 + self.extra_future_tokens  # pre-shifted (x, y1[, y2...])
         self.mbs = int(mbs)
         self.base_weights = tuple(float(w) for w in base_weights)
+        assert len(self.base_weights) == len(self.domains), (
+            f"weights len {len(self.base_weights)} != domains len {len(self.domains)}"
+        )
         self.device = device
         self.committed_cursors_path = committed_cursors_path
         self.queue_depth = int(queue_depth)
@@ -96,24 +101,24 @@ class StreamingMultiDomainPrefetcher:
 
         # Active producer state (owned by background thread)
         if initial_state is not None:
-            self.shard_idx = {d: int(initial_state["shard_idx"][d]) for d in DOMAINS}
-            self.offset_tok = {d: int(initial_state["offset_tok"][d]) for d in DOMAINS}
-            self.tokens_consumed = {d: int(initial_state["tokens_consumed"][d]) for d in DOMAINS}
-            self.deficit = {d: float(initial_state["deficit"][d]) for d in DOMAINS}
-            self.exhausted = {d: bool(initial_state["exhausted"][d]) for d in DOMAINS}
+            self.shard_idx = {d: int(initial_state["shard_idx"].get(d, 0)) for d in self.domains}
+            self.offset_tok = {d: int(initial_state["offset_tok"].get(d, 0)) for d in self.domains}
+            self.tokens_consumed = {d: int(initial_state["tokens_consumed"].get(d, 0)) for d in self.domains}
+            self.deficit = {d: float(initial_state["deficit"].get(d, 0.0)) for d in self.domains}
+            self.exhausted = {d: bool(initial_state["exhausted"].get(d, False)) for d in self.domains}
         else:
-            self.shard_idx = {d: 0 for d in DOMAINS}
-            self.offset_tok = {d: 0 for d in DOMAINS}
-            self.tokens_consumed = {d: 0 for d in DOMAINS}
-            self.deficit = {d: 0.0 for d in DOMAINS}
-            self.exhausted = {d: False for d in DOMAINS}
+            self.shard_idx = {d: 0 for d in self.domains}
+            self.offset_tok = {d: 0 for d in self.domains}
+            self.tokens_consumed = {d: 0 for d in self.domains}
+            self.deficit = {d: 0.0 for d in self.domains}
+            self.exhausted = {d: False for d in self.domains}
 
         # Exact committed state (updated on main thread upon batch consumption)
         self.committed_state = self._snapshot_state()
 
         # Memmap cache for current shard per domain (keep current + peek next)
         self._mm_cache: dict[tuple[str, int], np.memmap] = {}
-        self._done_meta: dict[str, Optional[dict]] = {d: None for d in DOMAINS}
+        self._done_meta: dict[str, Optional[dict]] = {d: None for d in self.domains}
 
         self._q: queue.Queue = queue.Queue(maxsize=self.queue_depth)
         self._stop_ev = threading.Event()
@@ -170,10 +175,10 @@ class StreamingMultiDomainPrefetcher:
         return mm
 
     def _active_weights(self) -> list[float]:
-        ws = [0.0 if self.exhausted[d] else self.base_weights[i] for i, d in enumerate(DOMAINS)]
+        ws = [0.0 if self.exhausted[d] else self.base_weights[i] for i, d in enumerate(self.domains)]
         tot = sum(ws)
         if tot <= 0.0:
-            raise RuntimeError("All 3 training domains are exhausted before total_steps completed!")
+            raise RuntimeError(f"All {len(self.domains)} training domains are exhausted before total_steps completed!")
         return [w / tot for w in ws]
 
     def _read_sequence(self, d: str) -> Optional[np.ndarray]:
@@ -240,10 +245,10 @@ class StreamingMultiDomainPrefetcher:
         for i in range(self.mbs):
             while True:
                 norm_w = self._active_weights()
-                for idx, d in enumerate(DOMAINS):
+                for idx, d in enumerate(self.domains):
                     if not self.exhausted[d]:
                         self.deficit[d] += norm_w[idx]
-                chosen = max((d for d in DOMAINS if not self.exhausted[d]), key=lambda d: self.deficit[d])
+                chosen = max((d for d in self.domains if not self.exhausted[d]), key=lambda d: self.deficit[d])
                 self.deficit[chosen] -= 1.0
 
                 seq = self._read_sequence(chosen)
@@ -326,7 +331,7 @@ class StreamingMultiDomainPrefetcher:
                     "tokens_consumed": int(self.committed_state["tokens_consumed"][d]),
                     "exhausted": bool(self.committed_state["exhausted"][d]),
                 }
-                for d in DOMAINS
+                for d in self.domains
             },
         }
         _atomic_write_json(self.committed_cursors_path, payload)
@@ -341,7 +346,7 @@ def eval_multidomain_bf16(
     eval_batches: int,
     device: torch.device,
 ) -> dict[str, float]:
-    """Evaluate all 3 disjoint val.bin sets in Pure BF16 for apples-to-apples comparisons."""
+    """Evaluate all disjoint val.bin sets in Pure BF16 for apples-to-apples comparisons."""
     cfg = model._fast_npu_cfg
     saved = (cfg.use_mxfp8_linear, cfg.use_mxfp8_lm_head)
     cfg.use_mxfp8_linear = False
@@ -352,8 +357,9 @@ def eval_multidomain_bf16(
     stride = seq_len + 1
     chunk = eval_mbs * stride
     out: dict[str, float] = {}
+    keys = list(val_bins.keys())
     try:
-        for d in DOMAINS:
+        for d in keys:
             vb = val_bins[d]
             n_b = min(eval_batches, len(vb) // chunk)
             tot = 0.0
@@ -363,7 +369,9 @@ def eval_multidomain_bf16(
                 res = model(input_ids=t[:, :-1].contiguous(), labels=t[:, 1:].contiguous(), use_cache=False)
                 tot += float(res.loss.float().item())
             out[d] = tot / max(1, n_b)
-        out["composite"] = sum(out[d] for d in DOMAINS) / len(DOMAINS)
+        out["composite"] = sum(out[d] for d in keys) / max(1, len(keys))
+        if all(d in out for d in ("web", "knowledge", "math")):
+            out["composite3"] = (out["web"] + out["knowledge"] + out["math"]) / 3.0
     finally:
         if was_training:
             model.train()

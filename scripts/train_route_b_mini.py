@@ -123,13 +123,14 @@ class RankStridedMultiDomainPrefetcher(StreamingMultiDomainPrefetcher):
     ) -> None:
         self.rank = int(rank)
         self.world_size = max(1, int(world_size))
+        doms = tuple(kwargs.get("domains", DOMAINS))
         if kwargs.get("initial_state") is None and self.world_size > 1:
             kwargs["initial_state"] = {
-                "shard_idx": {d: self.rank for d in DOMAINS},
-                "offset_tok": {d: 0 for d in DOMAINS},
-                "tokens_consumed": {d: 0 for d in DOMAINS},
-                "deficit": {d: 0.0 for d in DOMAINS},
-                "exhausted": {d: False for d in DOMAINS},
+                "shard_idx": {d: self.rank for d in doms},
+                "offset_tok": {d: 0 for d in doms},
+                "tokens_consumed": {d: 0 for d in doms},
+                "deficit": {d: 0.0 for d in doms},
+                "exhausted": {d: False for d in doms},
             }
         super().__init__(*args, **kwargs)
 
@@ -389,6 +390,7 @@ def _save_rolling_ckpt(
 def _write_global_cursors(
     cursors_path: Path,
     states_per_rank: list[dict],
+    domains: tuple[str, ...] = DOMAINS,
 ) -> None:
     payload = {
         "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -399,20 +401,52 @@ def _write_global_cursors(
                 "tokens_consumed": int(sum(s["tokens_consumed"][d] for s in states_per_rank)),
                 "exhausted": bool(all(s["exhausted"][d] for s in states_per_rank)),
             }
-            for d in DOMAINS
+            for d in domains
         },
     }
     _atomic_write_json(cursors_path, payload)
 
 
+def _parse_domains(spec: str) -> tuple[str, ...]:
+    return tuple(d.strip() for d in spec.split(",") if d.strip())
+
+
+def _load_val_bins(args: argparse.Namespace, active_domains: tuple[str, ...]) -> dict[str, np.ndarray]:
+    path_map = {
+        "web": args.val_web,
+        "knowledge": args.val_knowledge,
+        "math": args.val_math,
+        "zh": args.val_zh,
+        "code": args.val_code,
+    }
+    out: dict[str, np.ndarray] = {}
+    for d in active_domains:
+        vp = path_map.get(d, "")
+        if not vp:
+            raise ValueError(f"Missing --val-{d} argument for active domain {d!r}")
+        out[d] = np.fromfile(vp, dtype=np.uint32)
+    return out
+
+
+def _format_eval_losses(losses: dict[str, float], active_domains: tuple[str, ...]) -> str:
+    abbr = {"web": "web", "knowledge": "know", "math": "math", "zh": "zh", "code": "code"}
+    parts = [f"{abbr.get(d, d)}={losses[d]:.4f}" for d in active_domains]
+    if "composite3" in losses and len(active_domains) > 3:
+        parts.append(f"comp3={losses['composite3']:.5f}")
+    return " ".join(parts)
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser()
-    p.add_argument("--phase", choices=["a3_s1_s3", "a5_s4"], required=True)
+    p.add_argument("--phase", choices=["a3_s1_s3", "a3_s3_ext", "a5_s4"], required=True)
     p.add_argument("--run-dir", type=str, required=True)
     p.add_argument("--data-root", type=str, required=True)
+    p.add_argument("--domains", type=str, default="web,knowledge,math")
     p.add_argument("--val-web", type=str, required=True)
     p.add_argument("--val-knowledge", type=str, required=True)
     p.add_argument("--val-math", type=str, required=True)
+    p.add_argument("--val-zh", type=str, default="")
+    p.add_argument("--val-code", type=str, default="")
     p.add_argument("--tokenizer-dir", type=str, required=True)
     p.add_argument("--weights", type=str, default="0.55,0.23,0.22")
     p.add_argument("--seq-len", type=int, default=2048)
@@ -422,6 +456,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--s1-steps", type=int, default=8576)
     p.add_argument("--s2-steps", type=int, default=7248)
     p.add_argument("--s3-steps", type=int, default=10880)
+    # A3 Baton 1b S3 continuation steps (e.g. 9600 steps ~= 2.52B tokens ~= 17.0h on A3)
+    p.add_argument("--s3-ext-steps", type=int, default=9600)
     # A5 Baton 2/3 total steps
     p.add_argument("--s4-steps", type=int, default=73000)
     p.add_argument("--init-from-s3", type=str, default="")
@@ -510,7 +546,9 @@ def run_a3_s1_s3(args: argparse.Namespace) -> None:
     signal.signal(signal.SIGTERM, _on_sig)
     signal.signal(signal.SIGINT, _on_sig)
 
+    active_domains = _parse_domains(args.domains)
     weights = tuple(float(x.strip()) for x in args.weights.split(","))
+    assert len(weights) == len(active_domains), f"weights len {len(weights)} != domains len {len(active_domains)}"
     global_tok_per_step = args.mbs * args.seq_len * args.ga * world_size
 
     stages = [
@@ -604,7 +642,10 @@ def run_a3_s1_s3(args: argparse.Namespace) -> None:
         saved_ema = resumed.get("ema_counts")
         if saved_ema is not None and len(saved_ema) == len(ema_counts):
             for i, e in enumerate(saved_ema):
-                ema_counts[i].copy_(e.to(device=device, dtype=torch.float32))
+                if tuple(e.shape) == tuple(ema_counts[i].shape):
+                    ema_counts[i].copy_(e.to(device=device, dtype=torch.float32))
+                elif rank == 0:
+                    print(f"[RESUME] Skipping stale ema_counts[{i}] shape={tuple(e.shape)} != {tuple(ema_counts[i].shape)}", flush=True)
         del resumed
         torch.npu.empty_cache()
 
@@ -618,11 +659,7 @@ def run_a3_s1_s3(args: argparse.Namespace) -> None:
 
     val_bins = None
     if rank == 0:
-        val_bins = {
-            "web": np.fromfile(args.val_web, dtype=np.uint32),
-            "knowledge": np.fromfile(args.val_knowledge, dtype=np.uint32),
-            "math": np.fromfile(args.val_math, dtype=np.uint32),
-        }
+        val_bins = _load_val_bins(args, active_domains)
 
     sampler = RankStridedMultiDomainPrefetcher(
         data_root=args.data_root,
@@ -633,6 +670,7 @@ def run_a3_s1_s3(args: argparse.Namespace) -> None:
         committed_cursors_path=None,
         queue_depth=4,
         initial_state=init_sampler_state,
+        domains=active_domains,
         rank=rank,
         world_size=world_size,
     )
@@ -640,7 +678,7 @@ def run_a3_s1_s3(args: argparse.Namespace) -> None:
 
     init_states = _gather_sampler_states(sampler)
     if rank == 0:
-        _write_global_cursors(cursors_path, init_states)
+        _write_global_cursors(cursors_path, init_states, domains=active_domains)
         p_stats = count_arch_params(model)
         print(
             f"[A3_START] step={start_step}/{total_steps} stage=S{s_init['stage_id']} "
@@ -676,10 +714,9 @@ def run_a3_s1_s3(args: argparse.Namespace) -> None:
                 "step": int(step_i),
                 "tokens_seen": int(tokens_seen),
                 "active_flops": float(active_flops),
-                "val_web": float(losses["web"]),
-                "val_knowledge": float(losses["knowledge"]),
-                "val_math": float(losses["math"]),
+                **{f"val_{d}": float(losses[d]) for d in active_domains},
                 "val_loss": float(losses["composite"]),
+                "val_loss3": float(losses.get("composite3", losses["composite"])),
                 "val_ppl": float(math.exp(min(losses["composite"], 50.0))),
                 "best_val_loss": float(best_val_loss),
                 "wall_train_s": float(wall_train_s),
@@ -690,7 +727,7 @@ def run_a3_s1_s3(args: argparse.Namespace) -> None:
             emit(rec)
             print(
                 f"[EVAL:{tag}] step={step_i:05d} S{cur_stage['stage_id']} tok={tokens_seen/1e9:5.3f}B | "
-                f"web={losses['web']:.4f} know={losses['knowledge']:.4f} math={losses['math']:.4f} "
+                f"{_format_eval_losses(losses, active_domains)} "
                 f"comp={losses['composite']:.5f} (ppl={rec['val_ppl']:.2f}) ({dt:.1f}s)",
                 flush=True,
             )
@@ -701,7 +738,7 @@ def run_a3_s1_s3(args: argparse.Namespace) -> None:
         torch.npu.synchronize(device)
         states_all = _gather_sampler_states(sampler)
         if rank == 0:
-            _write_global_cursors(cursors_path, states_all)
+            _write_global_cursors(cursors_path, states_all, domains=active_domains)
             lut_cpu, lut_uniq = _extract_engram_lut(model)
             payload = {
                 "step": int(step_i),
@@ -830,7 +867,7 @@ def run_a3_s1_s3(args: argparse.Namespace) -> None:
 
                     states_all = _gather_sampler_states(sampler)
                     if rank == 0:
-                        _write_global_cursors(cursors_path, states_all)
+                        _write_global_cursors(cursors_path, states_all, domains=active_domains)
                     rec = {
                         "type": "train",
                         "phase": "a3_s1_s3",
@@ -887,6 +924,7 @@ def run_a3_s1_s3(args: argparse.Namespace) -> None:
                         model, opt, next_stage["n_routed"], ema_counts,
                         noise_scale=args.noise_scale, seed=args.seed + step,
                     )
+                    ema_counts = [torch.zeros(m.num_experts, dtype=torch.float32, device=device) for m in moe_layers]
                     if world_size > 1:
                         with torch.no_grad():
                             for p in model.parameters():
@@ -926,6 +964,394 @@ def run_a3_s1_s3(args: argparse.Namespace) -> None:
             dist.destroy_process_group()
 
 
+def run_a3_s3_ext(args: argparse.Namespace) -> None:
+    """2-die A3 HCCL DDP continuation of Stage S3 (6L / 64E / top-4) from s3_handoff_*.pt."""
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    rank = int(os.environ.get("RANK", "0"))
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    device = torch.device(f"npu:{local_rank}")
+    torch.npu.set_device(device)
+    if world_size > 1:
+        dist.init_process_group(backend="hccl", init_method="env://")
+
+    run_dir = Path(args.run_dir)
+    ckpt_dir = run_dir / "ckpts"
+    handoff_dir = run_dir / "handoff"
+    metrics_path = run_dir / "metrics.jsonl"
+    cursors_path = run_dir / "committed_cursors.json"
+    if rank == 0:
+        for d in (run_dir, ckpt_dir, handoff_dir):
+            d.mkdir(parents=True, exist_ok=True)
+    if world_size > 1:
+        dist.barrier()
+
+    stop_flag = {"requested": False, "sig": None}
+
+    def _on_sig(signum, frame):
+        if rank == 0:
+            print(f"\n[SIGNAL] Caught {signum}; will checkpoint cleanly after current step...", flush=True)
+        stop_flag["requested"] = True
+        stop_flag["sig"] = int(signum)
+
+    signal.signal(signal.SIGTERM, _on_sig)
+    signal.signal(signal.SIGINT, _on_sig)
+
+    active_domains = _parse_domains(args.domains)
+    weights = tuple(float(x.strip()) for x in args.weights.split(","))
+    assert len(weights) == len(active_domains), f"weights len {len(weights)} != domains len {len(active_domains)}"
+    global_tok_per_step = args.mbs * args.seq_len * args.ga * world_size
+    total_steps = int(args.s3_ext_steps)
+    decay_steps = int(round(total_steps * args.decay_ratio)) if args.decay_ratio > 0 else 0
+    rewarm_pts = [(0, int(args.warmup_steps), 0.05)] if args.warmup_steps > 0 else []
+
+    resumed = _load_resume_ckpt(ckpt_dir, args.resume)
+    if resumed is not None:
+        start_step = int(resumed["step"])
+        tokens_seen = int(resumed["tokens_seen"])
+        active_flops = float(resumed["active_flops"])
+        wall_train_s = float(resumed["wall_train_s"])
+        best_val_loss = float(resumed["best_val_loss"])
+        eval_history = list(resumed.get("eval_history", []))
+        lut_ov = resumed.get("engram_canon_lut")
+        uniq_ov = resumed.get("engram_n_canon")
+        per_rank_states = resumed.get("sampler_states_per_rank", [])
+        init_sampler_state = per_rank_states[rank] if rank < len(per_rank_states) else None
+        tok_dir_init = None if lut_ov is not None else args.tokenizer_dir
+        init_sd = resumed["model"]
+        init_opt_sd = resumed["optimizer_state"]
+        del resumed
+    else:
+        assert args.init_from_s3, "--init-from-s3 is required for a fresh a3_s3_ext run"
+        handoff = torch.load(args.init_from_s3, map_location="cpu", weights_only=False)
+        start_step = 0
+        tokens_seen = int(handoff.get("tokens_seen", 0))
+        active_flops = float(handoff.get("active_flops", 0.0))
+        wall_train_s = 0.0
+        best_val_loss = float("inf")
+        eval_history = []
+        lut_ov = handoff.get("engram_canon_lut")
+        uniq_ov = handoff.get("engram_n_canon")
+        init_sampler_state = None
+        tok_dir_init = None if lut_ov is not None else args.tokenizer_dir
+        init_sd = handoff["model"]
+        init_opt_sd = None
+        del handoff
+
+    model, fast_cfg, acfg = _build_mini_stage(
+        num_layers=6,
+        n_routed=64,
+        top_k=4,
+        use_mxfp8_hid=False,
+        fast_flags=A3_FAST_FLAGS,
+        device=device,
+        tokenizer_dir=tok_dir_init,
+        seed=args.seed,
+        z_loss_weight=args.z_loss_weight,
+        canon_lut_override=lut_ov,
+        canon_unique_override=uniq_ov,
+    )
+    model.load_state_dict(init_sd, strict=True)
+    del init_sd
+    verify_arch_fp32_guard(model)
+
+    if world_size > 1:
+        with torch.no_grad():
+            for p in model.parameters():
+                dist.broadcast(p.data, src=0)
+            for b in model.buffers():
+                dist.broadcast(b.data, src=0)
+
+    opt = FastBF16MasterMuon(
+        model.named_parameters(),
+        lr=args.lr_max,
+        momentum=0.95,
+        ns_steps=5,
+        weight_decay=args.weight_decay,
+        bf16_buf=True,
+        engram_lr_mult=3.0,
+        qkv_sizes_map=extract_qkv_sizes_map(model),
+    )
+    if init_opt_sd is not None:
+        opt.load_state_dict(init_opt_sd)
+        del init_opt_sd
+    torch.npu.empty_cache()
+
+    moe_layers = [l.moe for l in model.model.layers if getattr(l, "is_moe_layer", False)]
+    n_act = count_arch_params(model)["active_non_embed"]
+
+    def _gather_sampler_states(samp: RankStridedMultiDomainPrefetcher) -> list[dict]:
+        st = samp._snapshot_state() if not samp._thread else dict(samp.committed_state)
+        if world_size <= 1:
+            return [st]
+        out: list[Any] = [None] * world_size
+        dist.all_gather_object(out, st)
+        return out
+
+    val_bins = _load_val_bins(args, active_domains) if rank == 0 else None
+    sampler = RankStridedMultiDomainPrefetcher(
+        data_root=args.data_root,
+        seq_len=args.seq_len,
+        mbs=args.mbs,
+        base_weights=weights,
+        device=device,
+        committed_cursors_path=None,
+        queue_depth=4,
+        initial_state=init_sampler_state,
+        domains=active_domains,
+        rank=rank,
+        world_size=world_size,
+    )
+    sampler.start()
+
+    init_states = _gather_sampler_states(sampler)
+    if rank == 0:
+        _write_global_cursors(cursors_path, init_states, domains=active_domains)
+        p_stats = count_arch_params(model)
+        print(
+            f"[A3_EXT_START] step={start_step}/{total_steps} tokens_seen={tokens_seen/1e9:.3f}B "
+            f"domains={list(active_domains)} weights={list(weights)} ws={world_size} "
+            f"gtok/step={global_tok_per_step:,} add_tok={total_steps*global_tok_per_step/1e9:.3f}B | "
+            f"N_tot={p_stats['total_params']/1e6:.1f}M N_act={n_act/1e6:.2f}M | "
+            f"lr={args.lr_max:.2e} warmup={args.warmup_steps} decay={args.decay_ratio}",
+            flush=True,
+        )
+
+    def emit(rec: dict[str, Any]) -> None:
+        if rank == 0:
+            with metrics_path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(rec) + "\n")
+
+    def do_eval(tag: str, step_i: int) -> None:
+        nonlocal best_val_loss
+        if world_size > 1:
+            dist.barrier()
+        if rank == 0 and val_bins is not None:
+            set_arch_telemetry_enabled(model, False)
+            torch.npu.synchronize(device)
+            t0 = time.perf_counter()
+            losses = eval_multidomain_bf16(model, val_bins, args.seq_len, args.eval_mbs, args.eval_batches, device)
+            torch.npu.synchronize(device)
+            dt = time.perf_counter() - t0
+            best_val_loss = min(best_val_loss, losses["composite"])
+            rec = {
+                "type": "eval",
+                "phase": "a3_s3_ext",
+                "tag": tag,
+                "stage": 3,
+                "step": int(step_i),
+                "tokens_seen": int(tokens_seen),
+                "active_flops": float(active_flops),
+                **{f"val_{d}": float(losses[d]) for d in active_domains},
+                "val_loss": float(losses["composite"]),
+                "val_loss3": float(losses.get("composite3", losses["composite"])),
+                "val_ppl": float(math.exp(min(losses["composite"], 50.0))),
+                "best_val_loss": float(best_val_loss),
+                "wall_train_s": float(wall_train_s),
+                "eval_s": float(dt),
+                "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            }
+            eval_history.append(rec)
+            emit(rec)
+            print(
+                f"[EVAL:{tag}] step={step_i:05d} S3_EXT tok={tokens_seen/1e9:5.3f}B | "
+                f"{_format_eval_losses(losses, active_domains)} "
+                f"comp={losses['composite']:.5f} (ppl={rec['val_ppl']:.2f}) ({dt:.1f}s)",
+                flush=True,
+            )
+        if world_size > 1:
+            dist.barrier()
+
+    def do_save(step_i: int, handoff_tag: str = "latest") -> None:
+        torch.npu.synchronize(device)
+        states_all = _gather_sampler_states(sampler)
+        if rank == 0:
+            _write_global_cursors(cursors_path, states_all, domains=active_domains)
+            lut_cpu, lut_uniq = _extract_engram_lut(model)
+            payload = {
+                "step": int(step_i),
+                "stage_idx": 2,
+                "stage_id": 3,
+                "tokens_seen": int(tokens_seen),
+                "active_flops": float(active_flops),
+                "wall_train_s": float(wall_train_s),
+                "best_val_loss": float(best_val_loss),
+                "model": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+                "optimizer_state": opt.state_dict(),
+                "sampler_states_per_rank": states_all,
+                "eval_history": eval_history,
+                "engram_canon_lut": lut_cpu,
+                "engram_n_canon": lut_uniq,
+                "arch_cfg": acfg.__dict__,
+                "domains": list(active_domains),
+                "saved_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            }
+            p_ck, sz_gb, dt = _save_rolling_ckpt(ckpt_dir, payload)
+            print(f"[CKPT] Saved {p_ck.name} (step={step_i}, S3_EXT, {sz_gb:.2f} GiB in {dt:.1f}s)", flush=True)
+            _export_s3_handoff(handoff_dir, handoff_tag, model, acfg, step_i, tokens_seen, active_flops, states_all)
+        if world_size > 1:
+            dist.barrier()
+
+    if start_step == 0:
+        do_eval("init_s3_ext", 0)
+
+    model.train()
+    torch.npu.reset_peak_memory_stats(device)
+    win_start_t = time.perf_counter()
+    win_start_step = start_step
+    last_step_done = start_step
+
+    try:
+        for step in range(start_step + 1, total_steps + 1):
+            last_step_done = step
+            lr = _compute_wsd_lr(
+                step, total_steps, 0, decay_steps,
+                args.lr_max, args.lr_min, rewarm_pts,
+            )
+            gamma = float(args.router_bias_gamma)
+            opt.set_lr(lr)
+            opt.zero_grad()
+            GLOBAL_MX_CACHE.clear()
+
+            want_tel = (step % args.log_every == 0) or (step == start_step + 1) or (step == total_steps)
+            set_arch_telemetry_enabled(model, want_tel)
+            need_sync = (
+                (step % args.sync_every == 0)
+                or (step % args.log_every == 0)
+                or (step == start_step + 1)
+                or (args.eval_interval > 0 and step % args.eval_interval == 0)
+                or (args.ckpt_interval > 0 and step % args.ckpt_interval == 0)
+                or (step == total_steps)
+            )
+
+            ce_acc = torch.zeros((), dtype=torch.float32, device=device)
+            zl_acc = torch.zeros((), dtype=torch.float32, device=device)
+            step_counts = [torch.zeros(m.num_experts, dtype=torch.float32, device=device) for m in moe_layers]
+
+            for _ in range(args.ga):
+                x, y = sampler.next_batch()
+                out = model(input_ids=x, labels=y, use_cache=False)
+                loss = out.loss / args.ga
+                ce_mb = getattr(model, "_last_ce_loss", None)
+                ce_acc.add_((ce_mb if ce_mb is not None else out.loss.detach().float()) / args.ga)
+                zl_mb = getattr(model, "_last_z_loss", None)
+                if zl_mb is not None:
+                    zl_acc.add_(zl_mb / args.ga)
+                loss.backward()
+                for i, m in enumerate(moe_layers):
+                    if m.last_expert_counts is not None:
+                        step_counts[i].add_(m.last_expert_counts.float())
+
+            _allreduce_grads_bucketed(model, world_size, bucket_mb=64)
+            gnorm_t = opt.clip_grad_norm_(args.max_grad_norm)
+            opt.step()
+
+            for i, c in enumerate(step_counts):
+                if world_size > 1:
+                    dist.all_reduce(c, op=dist.ReduceOp.SUM)
+                if gamma > 0.0:
+                    with torch.no_grad():
+                        moe_layers[i].router_bias.add_(gamma * torch.sign(c.mean() - c))
+
+            tokens_seen += global_tok_per_step
+            active_flops += 6.0 * float(n_act) * float(global_tok_per_step)
+
+            if need_sync:
+                if world_size > 1:
+                    dist.all_reduce(ce_acc, op=dist.ReduceOp.SUM)
+                    dist.all_reduce(zl_acc, op=dist.ReduceOp.SUM)
+                    ce_acc.mul_(1.0 / float(world_size))
+                    zl_acc.mul_(1.0 / float(world_size))
+                torch.npu.synchronize(device)
+                now_t = time.perf_counter()
+                lv = float(ce_acc.item())
+                zv = float(zl_acc.item())
+                gv = float(gnorm_t.item())
+                lse_rms = math.sqrt(max(0.0, zv / args.z_loss_weight)) if args.z_loss_weight > 0.0 else 0.0
+                if not math.isfinite(lv) or not math.isfinite(zv) or not math.isfinite(gv):
+                    raise RuntimeError(f"Non-finite at step {step}: loss={lv} z={zv} g={gv}")
+
+                if step % args.log_every == 0 or step == start_step + 1 or step == total_steps:
+                    dt_win = now_t - win_start_t
+                    sw = max(1, step - win_start_step)
+                    wall_train_s += dt_win
+                    tps = (sw * global_tok_per_step) / max(dt_win, 1e-6)
+                    step_ms = (dt_win * 1000.0) / sw
+                    win_start_t = now_t
+                    win_start_step = step
+
+                    pk_hbm = torch.npu.max_memory_allocated(device) / (1024 ** 3)
+                    mr = sum(float((c.max() / c.mean().clamp_min(1e-6)).item()) for c in step_counts) / max(1, len(step_counts))
+                    arch_tel = collect_arch_telemetry(model)
+                    eta_h = ((total_steps - step) * step_ms) / 3_600_000.0
+
+                    states_all = _gather_sampler_states(sampler)
+                    if rank == 0:
+                        _write_global_cursors(cursors_path, states_all, domains=active_domains)
+                    rec = {
+                        "type": "train",
+                        "phase": "a3_s3_ext",
+                        "stage": 3,
+                        "step": int(step),
+                        "tokens_seen": int(tokens_seen),
+                        "active_flops": float(active_flops),
+                        "lr": float(lr),
+                        "train_loss": lv,
+                        "z_loss": zv,
+                        "lse_rms": lse_rms,
+                        "grad_norm": gv,
+                        "step_ms": step_ms,
+                        "tok_per_s": tps,
+                        "peak_hbm_gb": pk_hbm,
+                        "moe_max_mean": mr,
+                        "wall_train_s": wall_train_s,
+                        "eta_hours": eta_h,
+                        **arch_tel,
+                    }
+                    emit(rec)
+                    if rank == 0:
+                        extra = ""
+                        if "mhc_diag_mean" in arch_tel:
+                            extra += f" mhc_d={arch_tel['mhc_diag_mean']:.3f}/e={arch_tel['mhc_sk_err_max']:.1e}"
+                        if "engram_gate_mean" in arch_tel:
+                            extra += f" eng_g={arch_tel['engram_gate_mean']:.3f}"
+                        print(
+                            f"[A3:S3_EXT] step={step:05d}/{total_steps} tok={tokens_seen/1e9:5.3f}B | "
+                            f"loss={lv:.4f} lse={lse_rms:.2f} g={gv:.3f} lr={lr:.2e} | "
+                            f"tps={tps:7,.0f} ({step_ms:5.0f}ms) hbm={pk_hbm:.1f}G moe={mr:.2f}{extra} | eta={eta_h:.1f}h",
+                            flush=True,
+                        )
+
+            if (args.eval_interval > 0 and step % args.eval_interval == 0) or step == total_steps:
+                do_eval("final" if step == total_steps else "periodic", step)
+                win_start_t = time.perf_counter()
+                win_start_step = step
+
+            is_final = (step == total_steps)
+            if (args.ckpt_interval > 0 and step % args.ckpt_interval == 0) or is_final:
+                do_save(step, handoff_tag=("final" if is_final else "latest"))
+                win_start_t = time.perf_counter()
+                win_start_step = step
+
+            stop_int = torch.tensor(
+                [1 if (stop_flag["requested"] or (args.stop_after_step > 0 and step >= args.stop_after_step)) else 0],
+                dtype=torch.int32, device=device,
+            )
+            if world_size > 1:
+                dist.all_reduce(stop_int, op=dist.ReduceOp.MAX)
+            if int(stop_int.item()) > 0:
+                if rank == 0:
+                    print(f"[STOP] Graceful stop at step={step}. Saving checkpoint...", flush=True)
+                do_save(step, handoff_tag="latest")
+                break
+
+        if last_step_done == total_steps and not stop_flag["requested"] and rank == 0:
+            print(f"[COMPLETE:A3_EXT] Finished {total_steps:,} steps ({tokens_seen/1e9:.3f}B tokens) in {wall_train_s/3600:.2f}h!", flush=True)
+    finally:
+        sampler.stop()
+        if world_size > 1:
+            dist.destroy_process_group()
+
+
 def run_a5_s4(args: argparse.Namespace) -> None:
     """Single-card A5 Baton 2/3: loads S3 handoff -> G3(6L->10L) -> S4 + optional cooldown."""
     device = torch.device("npu:0")
@@ -947,7 +1373,9 @@ def run_a5_s4(args: argparse.Namespace) -> None:
     signal.signal(signal.SIGTERM, _on_sig)
     signal.signal(signal.SIGINT, _on_sig)
 
+    active_domains = _parse_domains(args.domains)
     weights = tuple(float(x.strip()) for x in args.weights.split(","))
+    assert len(weights) == len(active_domains), f"weights len {len(weights)} != domains len {len(active_domains)}"
     tok_per_step = args.mbs * args.seq_len * args.ga
     total_steps = int(args.s4_steps)
     decay_steps = int(round(total_steps * args.decay_ratio)) if args.decay_ratio > 0 else 0
@@ -1013,15 +1441,11 @@ def run_a5_s4(args: argparse.Namespace) -> None:
         print(f"[G3 DONE] 6L->10L in {g3_ev['growth_wall_s']:.2f}s", flush=True)
 
     moe_layers = [l.moe for l in model.model.layers if getattr(l, "is_moe_layer", False)]
-    val_bins = {
-        "web": np.fromfile(args.val_web, dtype=np.uint32),
-        "knowledge": np.fromfile(args.val_knowledge, dtype=np.uint32),
-        "math": np.fromfile(args.val_math, dtype=np.uint32),
-    }
+    val_bins = _load_val_bins(args, active_domains)
     sampler = StreamingMultiDomainPrefetcher(
         data_root=args.data_root, seq_len=args.seq_len, mbs=args.mbs,
         base_weights=weights, device=device, committed_cursors_path=cursors_path,
-        queue_depth=6, initial_state=init_sampler_state,
+        queue_depth=6, initial_state=init_sampler_state, domains=active_domains,
     )
     sampler.start()
     n_act = count_arch_params(model)["active_non_embed"]
@@ -1037,15 +1461,21 @@ def run_a5_s4(args: argparse.Namespace) -> None:
         best_val_loss = min(best_val_loss, losses["composite"])
         rec = {
             "type": "eval", "phase": "a5_s4", "tag": tag, "step": int(step_i),
-            "tokens_seen": int(tokens_seen), "val_web": float(losses["web"]),
-            "val_knowledge": float(losses["knowledge"]), "val_math": float(losses["math"]),
-            "val_loss": float(losses["composite"]), "val_ppl": float(math.exp(min(losses["composite"], 50.0))),
+            "tokens_seen": int(tokens_seen),
+            **{f"val_{d}": float(losses[d]) for d in active_domains},
+            "val_loss": float(losses["composite"]),
+            "val_loss3": float(losses.get("composite3", losses["composite"])),
+            "val_ppl": float(math.exp(min(losses["composite"], 50.0))),
             "best_val_loss": float(best_val_loss), "wall_train_s": float(wall_train_s),
             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
         eval_history.append(rec)
         emit(rec)
-        print(f"[EVAL:{tag}] step={step_i:05d} tok={tokens_seen/1e9:5.3f}B comp={losses['composite']:.5f} (ppl={rec['val_ppl']:.2f})", flush=True)
+        print(
+            f"[EVAL:{tag}] step={step_i:05d} tok={tokens_seen/1e9:5.3f}B | "
+            f"{_format_eval_losses(losses, active_domains)} comp={losses['composite']:.5f} (ppl={rec['val_ppl']:.2f})",
+            flush=True,
+        )
 
     def do_save(step_i: int) -> None:
         torch.npu.synchronize(device)
@@ -1152,6 +1582,8 @@ def main() -> None:
     args = parse_args()
     if args.phase == "a3_s1_s3":
         run_a3_s1_s3(args)
+    elif args.phase == "a3_s3_ext":
+        run_a3_s3_ext(args)
     else:
         run_a5_s4(args)
 

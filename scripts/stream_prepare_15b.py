@@ -28,31 +28,58 @@ from huggingface_hub import HfApi, hf_hub_download
 
 SHARD_TOKENS_DEFAULT = 67_108_864  # 64M uint32 tokens = 256 MB
 DOMAINS = ("web", "knowledge", "math")
+ALL_DOMAINS = ("web", "knowledge", "math", "zh", "code")
 
 DOMAIN_SPECS = {
     "web": {
         "repo_id": "HuggingFaceFW/fineweb-edu",
         "prefix": "sample/10BT/",
+        "fallback_repo_id": None,
         "fallback_prefix": "sample/100BT/",
         "fallback_skip_count": 14,
+        "fallback_text_col": "text",
         "text_col": "text",
         "default_target_tokens": 8_700_000_000,
     },
     "knowledge": {
         "repo_id": "wikimedia/wikipedia",
         "prefix": "20231101.en/train-",
-        "fallback_prefix": None,
-        "fallback_skip_count": 0,
+        "fallback_repo_id": "HuggingFaceTB/smollm-corpus",
+        "fallback_prefix": "cosmopedia-v2/train-",
+        "fallback_skip_count": 1,
+        "fallback_text_col": "text",
         "text_col": "text",
         "default_target_tokens": 3_650_000_000,
     },
     "math": {
         "repo_id": "HuggingFaceTB/finemath",
         "prefix": "finemath-4plus/train-",
+        "fallback_repo_id": None,
         "fallback_prefix": None,
         "fallback_skip_count": 0,
+        "fallback_text_col": "text",
         "text_col": "text",
         "default_target_tokens": 3_600_000_000,
+    },
+    "zh": {
+        "repo_id": "opencsg/Fineweb-Edu-Chinese-V2.1",
+        "prefix": "4_5/",
+        "fallback_repo_id": None,
+        "fallback_prefix": "3_4/",
+        "fallback_skip_count": 1,
+        "fallback_text_col": "text",
+        "text_col": "text",
+        "default_target_tokens": 1_000_000_000,
+    },
+    "code": {
+        "repo_id": "nick007x/github-code-2025",
+        "prefix": "above-2-stars/train_",
+        "fallback_repo_id": "OpenCoder-LLM/opc-fineweb-code-corpus",
+        "fallback_prefix": "data/train-",
+        "fallback_skip_count": 1,
+        "fallback_text_col": "text",
+        "text_col": "content",
+        "default_target_tokens": 800_000_000,
     },
 }
 
@@ -106,25 +133,57 @@ def _tokenize_batch_rust(tok, texts: list[str], eos_id: int) -> tuple[bytes, int
     return np.concatenate(chunks).tobytes(), docs
 
 
-def _list_domain_shards(domain: str) -> list[str]:
+def _list_domain_shards_with_val0(domain: str) -> tuple[list[dict], Optional[dict]]:
+    """Return (train_shard_entries, val0_entry). Strictly skips shard index 0 on primary."""
     spec = DOMAIN_SPECS[domain]
     api = HfApi(endpoint=os.environ.get("HF_ENDPOINT", "https://hf-mirror.com"))
-    files = api.list_repo_files(spec["repo_id"], repo_type="dataset")
+    primary_repo = spec["repo_id"]
+    files = api.list_repo_files(primary_repo, repo_type="dataset")
     primary = sorted(f for f in files if f.startswith(spec["prefix"]) and f.endswith(".parquet"))
-    # Strictly skip shard index 0 so existing val.bin sets stay 100% disjoint!
-    shards = primary[1:]
+    val0_entry = (
+        {"repo_id": primary_repo, "filename": primary[0], "text_col": spec["text_col"]}
+        if primary
+        else None
+    )
+    # Strictly skip shard index 0 so val.bin sets stay 100% disjoint!
+    entries = [
+        {"repo_id": primary_repo, "filename": f, "text_col": spec["text_col"]}
+        for f in primary[1:]
+    ]
     fb_prefix = spec.get("fallback_prefix")
     if fb_prefix:
-        fb = sorted(f for f in files if f.startswith(fb_prefix) and f.endswith(".parquet"))
+        fb_repo = spec.get("fallback_repo_id") or primary_repo
+        fb_col = spec.get("fallback_text_col") or spec["text_col"]
+        fb_files = files if fb_repo == primary_repo else api.list_repo_files(fb_repo, repo_type="dataset")
+        fb = sorted(f for f in fb_files if f.startswith(fb_prefix) and f.endswith(".parquet"))
         skip_n = int(spec.get("fallback_skip_count", 0))
-        shards.extend(fb[skip_n:])
-    if not shards:
-        raise RuntimeError(f"No parquet shards found for domain={domain} in {spec['repo_id']}")
-    return shards
+        entries.extend(
+            {"repo_id": fb_repo, "filename": f, "text_col": fb_col}
+            for f in fb[skip_n:]
+        )
+    if not entries:
+        raise RuntimeError(f"No parquet shards found for domain={domain} in {primary_repo}")
+    return entries, val0_entry
 
 
-def _download_or_reuse_parquet(domain: str, filename: str, raw_dir: Path, max_retries: int = 8) -> Path:
-    repo_id = DOMAIN_SPECS[domain]["repo_id"]
+def _list_domain_shards(domain: str) -> list[dict]:
+    entries, _ = _list_domain_shards_with_val0(domain)
+    return entries
+
+
+def _normalize_shard_entry(domain: str, entry) -> tuple[str, str, str]:
+    spec = DOMAIN_SPECS[domain]
+    if isinstance(entry, dict):
+        return (
+            str(entry.get("repo_id") or spec["repo_id"]),
+            str(entry["filename"]),
+            str(entry.get("text_col") or spec["text_col"]),
+        )
+    return spec["repo_id"], str(entry), spec["text_col"]
+
+
+def _download_or_reuse_parquet(domain: str, filename: str, raw_dir: Path, max_retries: int = 8, repo_id: Optional[str] = None) -> Path:
+    repo_id = repo_id or DOMAIN_SPECS[domain]["repo_id"]
     local_root = raw_dir / repo_id.replace("/", "__")
     local_path = local_root / filename
     if local_path.exists() and local_path.stat().st_size > 1_000_000:
@@ -169,7 +228,7 @@ def _cleanup_parquet_file(path: Path, raw_dir: Path) -> None:
         print(f"[CLEAN WARN] Failed to delete {path}: {e}", flush=True)
 
 
-def _try_reclaim_consumed_shards(out_root: Path, committed_file: Path, min_free_gb: float) -> float:
+def _try_reclaim_consumed_shards(out_root: Path, committed_file: Path, min_free_gb: float, active_domains: tuple[str, ...] = DOMAINS) -> float:
     free_gb = shutil.disk_usage(out_root).free / (1024**3)
     if free_gb >= min_free_gb or not committed_file.exists():
         return free_gb
@@ -181,7 +240,7 @@ def _try_reclaim_consumed_shards(out_root: Path, committed_file: Path, min_free_
         return free_gb
 
     reclaimed = 0
-    for d in DOMAINS:
+    for d in active_domains:
         info = domains_cur.get(d)
         if not info:
             continue
@@ -206,9 +265,9 @@ def _try_reclaim_consumed_shards(out_root: Path, committed_file: Path, min_free_
     return shutil.disk_usage(out_root).free / (1024**3)
 
 
-def _wait_for_disk(out_root: Path, committed_file: Path, min_free_gb: float) -> None:
+def _wait_for_disk(out_root: Path, committed_file: Path, min_free_gb: float, active_domains: tuple[str, ...] = DOMAINS) -> None:
     while True:
-        free_gb = _try_reclaim_consumed_shards(out_root, committed_file, min_free_gb)
+        free_gb = _try_reclaim_consumed_shards(out_root, committed_file, min_free_gb, active_domains)
         if free_gb >= min_free_gb:
             return
         print(f"[DISK WAIT] Only {free_gb:.1f} GiB free (< {min_free_gb:.1f} GiB). Sleeping 30s...", flush=True)
@@ -398,26 +457,96 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--raw-dir", type=str, default="/workspace/infix-v1-train/data_15b_raw")
     p.add_argument("--tokenizer-dir", type=str, default="/workspace/infix-v1-base-meta")
     p.add_argument("--committed-cursors", type=str, default="/workspace/infix-v1-train/runs/pretrain_15b/committed_cursors.json")
+    p.add_argument("--domains", type=str, default="web,knowledge,math")
     p.add_argument("--workers", type=int, default=16)
     p.add_argument("--shard-tokens", type=int, default=SHARD_TOKENS_DEFAULT)
     p.add_argument("--batch-size", type=int, default=512)
     p.add_argument("--min-free-gb", type=float, default=25.0)
     p.add_argument("--bootstrap-counts", type=str, default="")
     p.add_argument("--bootstrap-only", action="store_true")
+    p.add_argument("--skip-parquets", type=str, default="", help="e.g. web:14,knowledge:37,math:26 (applied on fresh domain state)")
+    p.add_argument("--build-val-dir", type=str, default="", help="Optional val output root for shard-0 val.bin builds")
+    p.add_argument("--build-val-domains", type=str, default="", help="Comma-separated domains whose shard 0 to tokenize into val.bin")
+    p.add_argument("--val-tokens", type=int, default=20_000_000)
     p.add_argument("--target-web", type=int, default=DOMAIN_SPECS["web"]["default_target_tokens"])
     p.add_argument("--target-knowledge", type=int, default=DOMAIN_SPECS["knowledge"]["default_target_tokens"])
     p.add_argument("--target-math", type=int, default=DOMAIN_SPECS["math"]["default_target_tokens"])
+    p.add_argument("--target-zh", type=int, default=DOMAIN_SPECS["zh"]["default_target_tokens"])
+    p.add_argument("--target-code", type=int, default=DOMAIN_SPECS["code"]["default_target_tokens"])
     return p.parse_args()
 
 
-def _read_consumed_tokens(committed_file: Path) -> dict[str, int]:
-    consumed = {d: 0 for d in DOMAINS}
+def _parse_domains(spec: str) -> tuple[str, ...]:
+    doms = tuple(d.strip() for d in spec.split(",") if d.strip())
+    for d in doms:
+        if d not in DOMAIN_SPECS:
+            raise ValueError(f"Unknown domain {d!r}; valid: {list(DOMAIN_SPECS.keys())}")
+    return doms
+
+
+def _build_val_from_shard0(
+    domain: str,
+    val0_entry: dict,
+    val_dir: Path,
+    tok,
+    eos_id: int,
+    raw_dir: Path,
+    val_tokens: int,
+    batch_size: int,
+) -> None:
+    out_bin = val_dir / domain / "val.bin"
+    if out_bin.exists() and out_bin.stat().st_size >= 4 * min(val_tokens, 1_000_000):
+        print(f"[VAL SKIP] {domain}: {out_bin} already exists ({out_bin.stat().st_size // 4:,} tok)", flush=True)
+        return
+    out_bin.parent.mkdir(parents=True, exist_ok=True)
+    repo_id, pq_name, text_col = _normalize_shard_entry(domain, val0_entry)
+    print(f"[VAL BUILD] {domain} from shard-0 {repo_id} :: {pq_name} (target={val_tokens:,} tok)", flush=True)
+    pq_path = _download_or_reuse_parquet(domain, pq_name, raw_dir, repo_id=repo_id)
+    tmp_bin = out_bin.with_name("val.bin.tmp")
+    written = 0
+    docs_total = 0
+    t0 = time.perf_counter()
+    with tmp_bin.open("wb") as fp:
+        for batch in _iter_rowgroup_batches(pq_path, text_col, batch_size):
+            data, docs = _tokenize_batch_rust(tok, batch, eos_id)
+            if not data:
+                continue
+            n_tok = len(data) // 4
+            take = min(n_tok, val_tokens - written)
+            if take > 0:
+                fp.write(memoryview(data)[: take * 4])
+                written += take
+                docs_total += docs
+            if written >= val_tokens:
+                break
+        fp.flush()
+        os.fsync(fp.fileno())
+    os.replace(tmp_bin, out_bin)
+    _atomic_write_json(
+        out_bin.with_suffix(".json"),
+        {
+            "domain": domain,
+            "source_repo": repo_id,
+            "source_parquet": pq_name,
+            "tokens": int(written),
+            "docs": int(docs_total),
+            "dtype": "uint32",
+            "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        },
+    )
+    _cleanup_parquet_file(pq_path, raw_dir)
+    dt = time.perf_counter() - t0
+    print(f"[VAL DONE] {domain}: {written:,} tok ({docs_total:,} docs) in {dt:.1f}s -> {out_bin}", flush=True)
+
+
+def _read_consumed_tokens(committed_file: Path, active_domains: tuple[str, ...] = DOMAINS) -> dict[str, int]:
+    consumed = {d: 0 for d in active_domains}
     if not committed_file.exists():
         return consumed
     try:
         cur = json.loads(committed_file.read_text(encoding="utf-8"))
         domains_cur = cur.get("domains", {})
-        for d in DOMAINS:
+        for d in active_domains:
             info = domains_cur.get(d)
             if isinstance(info, dict):
                 consumed[d] = int(info.get("tokens_consumed", 0))
@@ -428,6 +557,10 @@ def _read_consumed_tokens(committed_file: Path) -> dict[str, int]:
 
 def main() -> None:
     args = parse_args()
+    active_domains = _parse_domains(args.domains)
+    val_build_domains = _parse_domains(args.build_val_domains) if args.build_val_domains.strip() else ()
+    skip_parquets = _parse_counts(args.skip_parquets)
+
     # Configure pure-Rust Rayon thread pool BEFORE importing tokenizers!
     os.environ["TOKENIZERS_PARALLELISM"] = "true"
     os.environ["RAYON_NUM_THREADS"] = str(max(1, int(args.workers)))
@@ -448,6 +581,8 @@ def main() -> None:
         "web": int(args.target_web),
         "knowledge": int(args.target_knowledge),
         "math": int(args.target_math),
+        "zh": int(args.target_zh),
+        "code": int(args.target_code),
     }
 
     if state_path.exists():
@@ -456,14 +591,22 @@ def main() -> None:
     else:
         state = {"domains": {}, "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
 
-    for d in DOMAINS:
+    val0_map: dict[str, Optional[dict]] = {}
+    for d in active_domains:
         if d not in state["domains"]:
-            shards = _list_domain_shards(d)
-            print(f"[LIST] {d}: {len(shards)} parquet shards (shard 0 strictly skipped! first={shards[0]})", flush=True)
+            shards, val0_entry = _list_domain_shards_with_val0(d)
+            val0_map[d] = val0_entry
+            skip_n = int(skip_parquets.get(d, 0))
+            first_repo, first_pq, _ = _normalize_shard_entry(d, shards[min(skip_n, len(shards) - 1)])
+            print(
+                f"[LIST] {d}: {len(shards)} parquet shards (shard 0 strictly skipped! "
+                f"next_idx={skip_n}, first={first_repo}::{first_pq})",
+                flush=True,
+            )
             state["domains"][d] = {
                 "repo_id": DOMAIN_SPECS[d]["repo_id"],
                 "shard_list": shards,
-                "next_parquet_idx": 0,
+                "next_parquet_idx": skip_n,
                 "processed_parquets": [],
                 "shard_idx": 0,
                 "total_tokens": 0,
@@ -473,9 +616,18 @@ def main() -> None:
             }
     _atomic_write_json(state_path, state)
 
+    if args.build_val_dir and val_build_domains:
+        val_dir = Path(args.build_val_dir)
+        for d in val_build_domains:
+            v0 = val0_map.get(d)
+            if v0 is None:
+                _, v0 = _list_domain_shards_with_val0(d)
+            if v0 is not None:
+                _build_val_from_shard0(d, v0, val_dir, tok, eos_id, raw_dir, int(args.val_tokens), int(args.batch_size))
+
     writers = {
         d: DomainShardWriter(d, out_root / d, args.shard_tokens, targets[d], state["domains"][d])
-        for d in DOMAINS
+        for d in active_domains
     }
 
     bootstrap_counts = _parse_counts(args.bootstrap_counts)
@@ -489,15 +641,15 @@ def main() -> None:
         return True
 
     def _any_needs_more() -> bool:
-        return any(_domain_needs_more(d) for d in DOMAINS)
+        return any(_domain_needs_more(d) for d in active_domains)
 
     if not _any_needs_more():
         print("[SKIP] All requested targets/bootstrap counts already satisfied.", flush=True)
         return
 
-    targets_b = {k: round(v / 1e9, 3) for k, v in targets.items()}
+    targets_b = {d: round(targets[d] / 1e9, 3) for d in active_domains}
     print(
-        f"[START] pure-Rust RAYON_NUM_THREADS={args.workers} eos_id={eos_id} "
+        f"[START] domains={list(active_domains)} pure-Rust RAYON_NUM_THREADS={args.workers} eos_id={eos_id} "
         f"shard_tokens={args.shard_tokens:,} bootstrap_only={args.bootstrap_only} "
         f"bootstrap={bootstrap_counts} targets={targets_b} (B)",
         flush=True,
@@ -507,13 +659,13 @@ def main() -> None:
     tokens_this_run = 0
 
     while _any_needs_more():
-        cands = [d for d in DOMAINS if _domain_needs_more(d)]
+        cands = [d for d in active_domains if _domain_needs_more(d)]
         if not cands:
             break
         if in_bootstrap:
             chosen = min(cands, key=lambda d: writers[d].shard_idx / max(1, bootstrap_counts.get(d, 1)))
         else:
-            consumed = _read_consumed_tokens(committed_file)
+            consumed = _read_consumed_tokens(committed_file, active_domains)
 
             def _sched_key(dom: str) -> tuple[float, float]:
                 committed_tok = writers[dom].shard_idx * args.shard_tokens
@@ -525,7 +677,7 @@ def main() -> None:
             sched_summary = " ".join(
                 f"{dom}:buf={(writers[dom].shard_idx * args.shard_tokens - consumed[dom])/1e6:.0f}M"
                 f"({(writers[dom].shard_idx * args.shard_tokens - consumed[dom])/max(1, targets[dom])*100:.1f}%)"
-                for dom in DOMAINS
+                for dom in active_domains
             )
             print(f"[SCHED] pick={chosen} | {sched_summary}", flush=True)
 
@@ -539,10 +691,9 @@ def main() -> None:
             _atomic_write_json(state_path, state)
             continue
 
-        _wait_for_disk(out_root, committed_file, args.min_free_gb)
-        pq_name = shard_list[next_pq_idx]
-        pq_path = _download_or_reuse_parquet(d, pq_name, raw_dir)
-        text_col = DOMAIN_SPECS[d]["text_col"]
+        _wait_for_disk(out_root, committed_file, args.min_free_gb, active_domains)
+        repo_id, pq_name, text_col = _normalize_shard_entry(d, shard_list[next_pq_idx])
+        pq_path = _download_or_reuse_parquet(d, pq_name, raw_dir, repo_id=repo_id)
         t0 = time.perf_counter()
         pq_tok_before = w.total_tokens
 
@@ -561,7 +712,7 @@ def main() -> None:
         dt = time.perf_counter() - t0
         dt_all = time.perf_counter() - t_global
         print(
-            f"[PQ DONE] {d} :: {pq_name} | +{pq_tok_added/1e6:.1f}M tok in {dt:.1f}s "
+            f"[PQ DONE] {d} :: {repo_id}/{pq_name} | +{pq_tok_added/1e6:.1f}M tok in {dt:.1f}s "
             f"({pq_tok_added/max(dt,1e-3)/1e6:.2f}M tok/s) | total_run={tokens_this_run/1e9:.3f}B "
             f"({tokens_this_run/max(dt_all,1e-3)/1e6:.2f}M tok/s avg) | "
             f"free={shutil.disk_usage(out_root).free/(1024**3):.1f} GiB",
@@ -569,7 +720,7 @@ def main() -> None:
         )
 
         _cleanup_parquet_file(pq_path, raw_dir)
-        ds["processed_parquets"].append(pq_name)
+        ds["processed_parquets"].append(f"{repo_id}/{pq_name}" if repo_id != DOMAIN_SPECS[d]["repo_id"] else pq_name)
         ds["next_parquet_idx"] = next_pq_idx + 1
         _atomic_write_json(state_path, state)
 
@@ -578,7 +729,7 @@ def main() -> None:
     dt_all = time.perf_counter() - t_global
     print(
         f"[ALL DONE] produced={tokens_this_run/1e9:.3f}B tok in {dt_all/60:.2f}m | "
-        + " | ".join(f"{d}={writers[d].total_tokens/1e9:.3f}B ({writers[d].shard_idx} shards, done={writers[d].done})" for d in DOMAINS),
+        + " | ".join(f"{d}={writers[d].total_tokens/1e9:.3f}B ({writers[d].shard_idx} shards, done={writers[d].done})" for d in active_domains),
         flush=True,
     )
 
