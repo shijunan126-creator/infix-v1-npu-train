@@ -230,6 +230,25 @@ class FastNpuSinkFlashAttentionBSND(torch.autograd.Function):
 # ──────────────────────────────────────────────────────────────────────────
 # 4. DeepSeek-V3 Style Dual-Axis MXFP8 Linear & MXFP8 MoE (per-step cache)
 # ──────────────────────────────────────────────────────────────────────────
+_MX_SCALE_ALG: int = 0
+
+
+def _mx_quant_dual(t: torch.Tensor):
+    if _MX_SCALE_ALG > 0:
+        return torch_npu.npu_dynamic_mx_quant_with_dual_axis(
+            t, dst_type=torch_npu.float8_e4m3fn, scale_alg=_MX_SCALE_ALG
+        )
+    return torch_npu.npu_dynamic_mx_quant_with_dual_axis(t, dst_type=torch_npu.float8_e4m3fn)
+
+
+def _mx_quant_row(t: torch.Tensor):
+    if _MX_SCALE_ALG > 0:
+        return torch_npu.npu_dynamic_mx_quant(
+            t, axis=-1, dst_type=torch_npu.float8_e4m3fn, block_size=32, scale_alg=_MX_SCALE_ALG
+        )
+    return torch_npu.npu_dynamic_mx_quant(t, axis=-1, dst_type=torch_npu.float8_e4m3fn, block_size=32)
+
+
 class _MXFP8WeightCache:
     """Caches dual-axis MXFP8 quantized weights across ga microbatches within 1 step."""
 
@@ -244,7 +263,7 @@ class _MXFP8WeightCache:
         key = id(w)
         if self.enabled and key in self._cache:
             return self._cache[key]
-        w1, ws1, w2, ws2 = torch_npu.npu_dynamic_mx_quant_with_dual_axis(w, dst_type=torch_npu.float8_e4m3fn)
+        w1, ws1, w2, ws2 = _mx_quant_dual(w)
         val = (w1, ws1, w2, ws2)
         if self.enabled:
             self._cache[key] = val
@@ -255,7 +274,7 @@ class _MXFP8WeightCache:
         if self.enabled and key in self._cache:
             return self._cache[key]
         # 3D dual-axis MXFP8 quant: 2.86x faster than two separate quants + transpose copy!
-        w1, ws1, w2, ws2 = torch_npu.npu_dynamic_mx_quant_with_dual_axis(w, dst_type=torch_npu.float8_e4m3fn)
+        w1, ws1, w2, ws2 = _mx_quant_dual(w)
         val = (w1, ws1, w2, ws2)
         if self.enabled:
             self._cache[key] = val
@@ -272,7 +291,7 @@ class MXFP8LinearFunction(torch.autograd.Function):
     def forward(ctx, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         orig_shape = x.shape
         x2d = x.reshape(-1, orig_shape[-1])
-        x1, xs1, x2, xs2 = torch_npu.npu_dynamic_mx_quant_with_dual_axis(x2d, dst_type=torch_npu.float8_e4m3fn)
+        x1, xs1, x2, xs2 = _mx_quant_dual(x2d)
         w1, ws1, w2, ws2 = GLOBAL_MX_CACHE.get_linear_weight(weight)
         y = torch_npu.npu_quant_matmul(
             x1, w1.t(), ws1.transpose(0, 1),
@@ -291,7 +310,7 @@ class MXFP8LinearFunction(torch.autograd.Function):
     def backward(ctx, grad_out: torch.Tensor):
         x2, xs2, w2, ws2 = ctx.saved_tensors
         go2d = grad_out.reshape(-1, grad_out.shape[-1])
-        go1, gs1, go2, gs2 = torch_npu.npu_dynamic_mx_quant_with_dual_axis(go2d, dst_type=torch_npu.float8_e4m3fn)
+        go1, gs1, go2, gs2 = _mx_quant_dual(go2d)
         dx = None
         dw = None
         if ctx.needs_input_grad[0]:
@@ -321,7 +340,7 @@ class MXFP8GroupedMatmulFwdFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x_perm: torch.Tensor, weight_e_out_in: torch.Tensor, counts: torch.Tensor) -> torch.Tensor:
         x_perm = x_perm.contiguous()
-        xq, xs = torch_npu.npu_dynamic_mx_quant(x_perm, axis=-1, dst_type=torch_npu.float8_e4m3fn, block_size=32)
+        xq, xs = _mx_quant_row(x_perm)
         w1, ws1, w2, ws2 = GLOBAL_MX_CACHE.get_moe_weight_fwd(weight_e_out_in)
         out = torch_npu.npu_grouped_matmul(
             [xq], [w1.transpose(1, 2)],
@@ -343,7 +362,7 @@ class MXFP8GroupedMatmulFwdFunction(torch.autograd.Function):
         dx = None
         dw = None
         if ctx.needs_input_grad[0]:
-            gq, gs = torch_npu.npu_dynamic_mx_quant(grad_out, axis=-1, dst_type=torch_npu.float8_e4m3fn, block_size=32)
+            gq, gs = _mx_quant_row(grad_out)
             dx = torch_npu.npu_grouped_matmul(
                 [gq], [w2],
                 scale=[ws2],
@@ -508,6 +527,169 @@ class FastNpuLinearCEZLoss(torch.autograd.Function):
         return gh, gw, None, None, None
 
 
+class ChunkedFastNpuLinearCEZLoss(torch.autograd.Function):
+    """Chunked Linear + npu_cross_entropy_loss + exact FP32 z-loss (BF16 or cached dual-axis MXFP8).
+
+    Cuts peak [N, V] logits/logp/grad HBM by N / chunk_tokens (unlocking mbs=16/24/32 on A5)
+    while reusing GLOBAL_MX_CACHE.get_linear_weight(lm_head.weight) across all chunks and microbatches.
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        h: torch.Tensor,
+        weight: torch.Tensor,
+        labels: torch.Tensor,
+        z_scale: float,
+        chunk_tokens: int = 4096,
+        use_mxfp8: bool = False,
+        two_gemm_dw: bool = False,
+        out_stats: Optional[list] = None,
+    ) -> torch.Tensor:
+        N, H = h.shape
+        V = weight.shape[0]
+        z_scale = float(z_scale)
+        inv_N = 1.0 / float(N)
+        chunk = max(32, (int(chunk_tokens) // 32) * 32)
+        need_h = ctx.needs_input_grad[0]
+        need_w = ctx.needs_input_grad[1]
+        can_mx = (
+            use_mxfp8
+            and h.dtype == torch.bfloat16
+            and H % 32 == 0
+            and V % 32 == 0
+        )
+
+        if can_mx:
+            w1, ws1, w2, ws2 = GLOBAL_MX_CACHE.get_linear_weight(weight)
+            w1t = w1.t()
+            ws1t = ws1.transpose(0, 1)
+        else:
+            w_det = weight.detach()
+
+        h_det = h.detach()
+        tot_ce = torch.zeros((), dtype=torch.float32, device=h.device)
+        tot_zl = torch.zeros((), dtype=torch.float32, device=h.device)
+        dH = torch.empty_like(h_det) if (need_h or need_w) and need_h else None
+        dW_acc = torch.zeros((V, H), dtype=torch.float32, device=h.device) if need_w else None
+
+        for st in range(0, N, chunk):
+            ed = min(st + chunk, N)
+            M = ed - st
+            hc = h_det[st:ed]
+            lc = labels[st:ed]
+            safe_yc = lc.clamp(0, V - 1)
+            ar = torch.arange(M, device=h.device, dtype=torch.long)
+            use_mx_c = can_mx and (M % 32 == 0)
+
+            if use_mx_c:
+                x1, xs1, x2, xs2 = _mx_quant_dual(hc)
+                logits = torch_npu.npu_quant_matmul(
+                    x1, w1t, ws1t,
+                    pertoken_scale=xs1,
+                    output_dtype=h.dtype,
+                    scale_dtype=torch_npu.float8_e8m0fnu,
+                    pertoken_scale_dtype=torch_npu.float8_e8m0fnu,
+                    group_sizes=[1, 1, 32],
+                )
+            else:
+                logits = F.linear(hc, weight.detach())
+
+            if not (need_h or need_w):
+                ce_raw, logp, _, _ = torch_npu.npu_cross_entropy_loss(logits, lc, reduction="mean")
+                ce_c = ce_raw.reshape(()).float() * (M * inv_N)
+                tot_ce.add_(ce_c.detach())
+                if z_scale > 0.0:
+                    lse = logits[ar, safe_yc].float() - logp[ar, safe_yc].float()
+                    tot_zl.add_((z_scale * inv_N) * (lse * lse).sum().detach())
+                del logits, logp, ce_raw
+                continue
+
+            with torch.enable_grad():
+                logits_req = logits.detach().requires_grad_(True)
+                ce_raw, logp, _, _ = torch_npu.npu_cross_entropy_loss(logits_req, lc, reduction="mean")
+                ce_c = ce_raw.reshape(()) * (M * inv_N)
+
+            lse = logits[ar, safe_yc].float() - logp[ar, safe_yc].float() if z_scale > 0.0 else None
+            tot_ce.add_(ce_c.detach().float())
+            if z_scale > 0.0:
+                tot_zl.add_((z_scale * inv_N) * (lse * lse).sum().detach())
+
+            (g,) = torch.autograd.grad(ce_c, logits_req, torch.ones_like(ce_c))
+            del logits, logits_req, logp, ce_raw
+
+            s = (2.0 * z_scale) * lse if z_scale > 0.0 else None
+            if use_mx_c:
+                g1, gs1, g2, gs2 = _mx_quant_dual(g)
+                if need_h:
+                    dH_ce = torch_npu.npu_quant_matmul(
+                        g1, w2, ws2,
+                        pertoken_scale=gs1,
+                        output_dtype=h.dtype,
+                        scale_dtype=torch_npu.float8_e8m0fnu,
+                        pertoken_scale_dtype=torch_npu.float8_e8m0fnu,
+                        group_sizes=[1, 1, 32],
+                    )
+                    if z_scale > 0.0:
+                        w_y = weight.detach().index_select(0, safe_yc).float()
+                        dH[st:ed] = ((1.0 + s).unsqueeze(1) * dH_ce.float() + (s * inv_N).unsqueeze(1) * w_y).to(h.dtype)
+                    else:
+                        dH[st:ed] = dH_ce
+                if need_w:
+                    dW_c = torch_npu.npu_quant_matmul(
+                        g2.t(), x2, xs2,
+                        pertoken_scale=gs2.transpose(0, 1),
+                        output_dtype=torch.float32,
+                        scale_dtype=torch_npu.float8_e8m0fnu,
+                        pertoken_scale_dtype=torch_npu.float8_e8m0fnu,
+                        group_sizes=[1, 1, 32],
+                    )
+                    dW_acc.add_(dW_c)
+                    if z_scale > 0.0:
+                        if two_gemm_dw:
+                            hc_s = (s.unsqueeze(1) * hc.float()).to(h.dtype)
+                            _, _, x2s, xs2s = _mx_quant_dual(hc_s)
+                            dW_z1 = torch_npu.npu_quant_matmul(
+                                g2.t(), x2s, xs2s,
+                                pertoken_scale=gs2.transpose(0, 1),
+                                output_dtype=torch.float32,
+                                scale_dtype=torch_npu.float8_e8m0fnu,
+                                pertoken_scale_dtype=torch_npu.float8_e8m0fnu,
+                                group_sizes=[1, 1, 32],
+                            )
+                            dW_acc.add_(dW_z1)
+                        dW_acc.index_add_(0, safe_yc, (s * inv_N).unsqueeze(1) * hc.float())
+            else:
+                if need_h:
+                    dH_ce = torch.mm(g, weight.detach())
+                    if z_scale > 0.0:
+                        w_y = weight.detach().index_select(0, safe_yc).float()
+                        dH[st:ed] = ((1.0 + s).unsqueeze(1) * dH_ce.float() + (s * inv_N).unsqueeze(1) * w_y).to(h.dtype)
+                    else:
+                        dH[st:ed] = dH_ce
+                if need_w:
+                    dW_acc.add_(torch.mm(g.t(), hc).float())
+                    if z_scale > 0.0:
+                        if two_gemm_dw:
+                            hc_s = (s.unsqueeze(1) * hc.float()).to(g.dtype)
+                            dW_acc.add_(torch.mm(g.t(), hc_s).float())
+                        dW_acc.index_add_(0, safe_yc, (s * inv_N).unsqueeze(1) * hc.float())
+            del g
+
+        if out_stats is not None:
+            out_stats.append((tot_ce.detach(), tot_zl.detach()))
+        ctx.save_for_backward(dH, dW_acc)
+        ctx.w_dtype = weight.dtype
+        return tot_ce + tot_zl
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        dH, dW = ctx.saved_tensors
+        gh = dH * grad_out.to(dH.dtype) if dH is not None else None
+        gw = (dW * grad_out.float()).to(ctx.w_dtype) if dW is not None else None
+        return gh, gw, None, None, None, None, None, None
+
+
 @dataclass
 class FastNPUConfig:
     use_npu_rmsnorm: bool = True
@@ -525,6 +707,9 @@ class FastNPUConfig:
     use_mxfp8_lm_head: bool = False
     use_mxfp8_moe: bool = False
     z_loss_weight: float = 0.0
+    scale_alg: int = 0
+    lm_head_chunk_tokens: int = 0
+    lm_head_two_gemm_dw: bool = True
 
 
 def patch_layer_fast_npu(layer: nn.Module, cfg: FastNPUConfig) -> None:
@@ -742,6 +927,8 @@ def patch_layer_fast_npu(layer: nn.Module, cfg: FastNPUConfig) -> None:
 
 def patch_infix_fast_npu(model: nn.Module, cfg: FastNPUConfig) -> nn.Module:
     """Apply surgical Ascend 950PR optimizations to an InfixV1ForCausalLM in-place."""
+    global _MX_SCALE_ALG
+    _MX_SCALE_ALG = int(cfg.scale_alg)
     model._fast_npu_cfg = cfg
     if cfg.use_npu_rmsnorm:
         for mod in model.modules():
@@ -791,6 +978,38 @@ def patch_infix_fast_npu(model: nn.Module, cfg: FastNPUConfig) -> nn.Module:
                     h_flat = hidden_states[:, :-1, :].reshape(-1, hidden_states.shape[-1])
                     l_flat = labels[:, 1:].reshape(-1)
                 eff_z = float(_cfg.z_loss_weight) if self.training else 0.0
+                if _use_fce and _cfg.lm_head_chunk_tokens > 0 and self.lm_head.bias is None:
+                    stats: list = []
+                    loss = ChunkedFastNpuLinearCEZLoss.apply(
+                        h_flat,
+                        self.lm_head.weight,
+                        l_flat,
+                        eff_z,
+                        int(_cfg.lm_head_chunk_tokens),
+                        bool(_cfg.use_mxfp8_lm_head),
+                        bool(_cfg.lm_head_two_gemm_dw),
+                        stats,
+                    )
+                    self._last_ce_loss, self._last_z_loss = stats[0]
+                    mtp_mod = getattr(self, "mtp_module", None)
+                    if self.training and labels_mtp is not None and mtp_mod is not None:
+                        h_mtp = mtp_mod(hidden_states, labels, self.model.embed_tokens)
+                        mtp_stats: list = []
+                        loss_mtp = ChunkedFastNpuLinearCEZLoss.apply(
+                            h_mtp.reshape(-1, h_mtp.shape[-1]),
+                            self.lm_head.weight,
+                            labels_mtp.reshape(-1),
+                            eff_z,
+                            int(_cfg.lm_head_chunk_tokens),
+                            bool(_cfg.use_mxfp8_lm_head),
+                            bool(_cfg.lm_head_two_gemm_dw),
+                            mtp_stats,
+                        )
+                        self._last_mtp_ce_loss = mtp_stats[0][0]
+                        loss = loss + float(mtp_mod.loss_weight) * loss_mtp
+                    else:
+                        self._last_mtp_ce_loss = None
+                    return InfixV1CausalLMOutputWithPast(loss=loss, logits=None, past_key_values=outputs.past_key_values)
                 if _use_fce and eff_z > 0.0 and not _cfg.use_mxfp8_lm_head and self.lm_head.bias is None:
                     stats: list = []
                     loss = FastNpuLinearCEZLoss.apply(h_flat, self.lm_head.weight, l_flat, eff_z, stats)

@@ -804,6 +804,66 @@ def _mhc_mixout_bwd_kernel(
         tl.store(dhr_part + dr_base + i * 4 + 3, tl.sum(gi * x3, axis=1), mask=mr)
 
 
+@triton.jit
+def _mhc_mixout_bwd_1c_kernel(
+    go_ptr, x_ptr, y_ptr, hres_ptr, hpost_ptr,
+    dx_ptr, dy_ptr, dhr_ptr, dhp_ptr,
+    R, C,
+    BLOCK_R: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    """Single-pass MixOut backward for C <= 1024 (eliminates HBM partial reductions)."""
+    pid_r = tl.program_id(0)
+    r = pid_r * BLOCK_R + tl.arange(0, BLOCK_R)
+    c = tl.arange(0, BLOCK_C)
+    mr = r < R
+    mc = c < C
+    m2 = mr[:, None] & mc[None, :]
+
+    base = r[:, None] * (4 * C) + c[None, :]
+    g0 = tl.load(go_ptr + base + 0 * C, mask=m2, other=0.0).to(tl.float32)
+    g1 = tl.load(go_ptr + base + 1 * C, mask=m2, other=0.0).to(tl.float32)
+    g2 = tl.load(go_ptr + base + 2 * C, mask=m2, other=0.0).to(tl.float32)
+    g3 = tl.load(go_ptr + base + 3 * C, mask=m2, other=0.0).to(tl.float32)
+
+    rb = r * 16
+    pb = r * 4
+    hp0 = tl.load(hpost_ptr + pb + 0, mask=mr, other=0.0).to(tl.float32)[:, None]
+    hp1 = tl.load(hpost_ptr + pb + 1, mask=mr, other=0.0).to(tl.float32)[:, None]
+    hp2 = tl.load(hpost_ptr + pb + 2, mask=mr, other=0.0).to(tl.float32)[:, None]
+    hp3 = tl.load(hpost_ptr + pb + 3, mask=mr, other=0.0).to(tl.float32)[:, None]
+    dy = hp0 * g0 + hp1 * g1 + hp2 * g2 + hp3 * g3
+    tl.store(dy_ptr + r[:, None] * C + c[None, :], dy.to(tl.bfloat16), mask=m2)
+
+    for j in tl.static_range(4):
+        w0 = tl.load(hres_ptr + rb + 0 * 4 + j, mask=mr, other=0.0).to(tl.float32)[:, None]
+        w1 = tl.load(hres_ptr + rb + 1 * 4 + j, mask=mr, other=0.0).to(tl.float32)[:, None]
+        w2 = tl.load(hres_ptr + rb + 2 * 4 + j, mask=mr, other=0.0).to(tl.float32)[:, None]
+        w3 = tl.load(hres_ptr + rb + 3 * 4 + j, mask=mr, other=0.0).to(tl.float32)[:, None]
+        dxj = w0 * g0 + w1 * g1 + w2 * g2 + w3 * g3
+        tl.store(dx_ptr + base + j * C, dxj.to(tl.bfloat16), mask=m2)
+
+    yv = tl.load(y_ptr + r[:, None] * C + c[None, :], mask=m2, other=0.0).to(tl.float32)
+    tl.store(dhp_ptr + pb + 0, tl.sum(g0 * yv, axis=1), mask=mr)
+    tl.store(dhp_ptr + pb + 1, tl.sum(g1 * yv, axis=1), mask=mr)
+    tl.store(dhp_ptr + pb + 2, tl.sum(g2 * yv, axis=1), mask=mr)
+    tl.store(dhp_ptr + pb + 3, tl.sum(g3 * yv, axis=1), mask=mr)
+
+    x0 = tl.load(x_ptr + base + 0 * C, mask=m2, other=0.0).to(tl.float32)
+    x1 = tl.load(x_ptr + base + 1 * C, mask=m2, other=0.0).to(tl.float32)
+    x2 = tl.load(x_ptr + base + 2 * C, mask=m2, other=0.0).to(tl.float32)
+    x3 = tl.load(x_ptr + base + 3 * C, mask=m2, other=0.0).to(tl.float32)
+    for i in tl.static_range(4):
+        if i == 0: gi = g0
+        elif i == 1: gi = g1
+        elif i == 2: gi = g2
+        else: gi = g3
+        tl.store(dhr_ptr + rb + i * 4 + 0, tl.sum(gi * x0, axis=1), mask=mr)
+        tl.store(dhr_ptr + rb + i * 4 + 1, tl.sum(gi * x1, axis=1), mask=mr)
+        tl.store(dhr_ptr + rb + i * 4 + 2, tl.sum(gi * x2, axis=1), mask=mr)
+        tl.store(dhr_ptr + rb + i * 4 + 3, tl.sum(gi * x3, axis=1), mask=mr)
+
+
 class TritonMHCMixOut(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -821,7 +881,10 @@ class TritonMHCMixOut(torch.autograd.Function):
         hr_c = h_res.contiguous()
         hp_c = h_post.contiguous()
         out = torch.empty_like(x_c)
-        BLOCK_R, BLOCK_C = 16, 256
+        if C <= 1024 and (C & (C - 1)) == 0:
+            BLOCK_R, BLOCK_C = 8, C
+        else:
+            BLOCK_R, BLOCK_C = 16, 256
         grid = (triton.cdiv(R, BLOCK_R), triton.cdiv(C, BLOCK_C))
         _mhc_mixout_fwd_kernel[grid](x_c, y_c, hr_c, hp_c, out, R, C, BLOCK_R=BLOCK_R, BLOCK_C=BLOCK_C)
         ctx.save_for_backward(x_c, y_c, hr_c, hp_c)
@@ -835,6 +898,20 @@ class TritonMHCMixOut(torch.autograd.Function):
         go = grad_out.contiguous()
         dx = torch.empty_like(x_c)
         dy = torch.empty_like(y_c)
+        if C <= 1024 and (C & (C - 1)) == 0:
+            BLOCK_R = 4
+            dhr = torch.empty((R, 16), dtype=torch.float32, device=x_c.device)
+            dhp = torch.empty((R, 4), dtype=torch.float32, device=x_c.device)
+            _mhc_mixout_bwd_1c_kernel[(triton.cdiv(R, BLOCK_R),)](
+                go, x_c, y_c, hr_c, hp_c, dx, dy, dhr, dhp, R, C,
+                BLOCK_R=BLOCK_R, BLOCK_C=C,
+            )
+            return (
+                dx,
+                dy,
+                dhr.to(hr_c.dtype).view(B, S, 4, 4),
+                dhp.to(hp_c.dtype).view(B, S, 4),
+            )
         BLOCK_R, BLOCK_C = 16, 256
         num_c = triton.cdiv(C, BLOCK_C)
         dhr_part = torch.empty((R, num_c, 16), dtype=torch.float32, device=x_c.device)

@@ -305,6 +305,11 @@ def _build_mini_stage(
     z_loss_weight: float,
     canon_lut_override: Optional[torch.Tensor] = None,
     canon_unique_override: Optional[int] = None,
+    use_mxfp8_moe: bool = False,
+    use_mxfp8_lm_head: bool = False,
+    scale_alg: int = 0,
+    lm_head_chunk_tokens: int = 0,
+    lm_head_two_gemm_dw: bool = True,
 ) -> tuple[InfixV1ForCausalLM, FastNPUConfig, ArchConfig]:
     torch.manual_seed(seed)
     torch.npu.manual_seed_all(seed)
@@ -322,9 +327,12 @@ def _build_mini_stage(
         use_triton_cswiglu=True,
         preshift_labels=True,
         use_mxfp8_linear=bool(use_mxfp8_hid),
-        use_mxfp8_lm_head=False,
-        use_mxfp8_moe=False,
+        use_mxfp8_lm_head=bool(use_mxfp8_lm_head),
+        use_mxfp8_moe=bool(use_mxfp8_moe),
         z_loss_weight=float(z_loss_weight),
+        scale_alg=int(scale_alg),
+        lm_head_chunk_tokens=int(lm_head_chunk_tokens),
+        lm_head_two_gemm_dw=bool(lm_head_two_gemm_dw),
     )
     patch_infix_fast_npu(model, fast_cfg)
     acfg = ArchConfig(
@@ -462,6 +470,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--s4-steps", type=int, default=73000)
     p.add_argument("--init-from-s3", type=str, default="")
     p.add_argument("--use-mxfp8-hid", action="store_true")
+    p.add_argument("--use-mxfp8-moe", action="store_true")
+    p.add_argument("--use-mxfp8-lm-head", action="store_true")
+    p.add_argument("--scale-alg", type=int, default=0)
+    p.add_argument("--lm-head-chunk-tokens", type=int, default=0)
+    p.add_argument("--lm-head-one-gemm-dw", action="store_true")
+    p.add_argument("--fast-mhc-sinkhorn", action="store_true")
     p.add_argument("--warmup-steps", type=int, default=500)
     p.add_argument("--decay-ratio", type=float, default=0.0)
     p.add_argument("--lr-max", type=float, default=3.0e-4)
@@ -1382,6 +1396,7 @@ def run_a5_s4(args: argparse.Namespace) -> None:
     cooldown_start = total_steps - decay_steps
     a5_flags = dict(A5_FAST_FLAGS)
     a5_flags["fast_engram_mxfp8"] = bool(args.use_mxfp8_hid)
+    a5_flags["fast_mhc_sinkhorn"] = bool(args.fast_mhc_sinkhorn)
 
     resumed = _load_resume_ckpt(ckpt_dir, args.resume)
     if resumed is not None:
@@ -1400,6 +1415,11 @@ def run_a5_s4(args: argparse.Namespace) -> None:
             tokenizer_dir=None if lut_ov is not None else args.tokenizer_dir,
             seed=args.seed, z_loss_weight=args.z_loss_weight,
             canon_lut_override=lut_ov, canon_unique_override=uniq_ov,
+            use_mxfp8_moe=bool(args.use_mxfp8_moe),
+            use_mxfp8_lm_head=bool(args.use_mxfp8_lm_head),
+            scale_alg=int(args.scale_alg),
+            lm_head_chunk_tokens=int(args.lm_head_chunk_tokens),
+            lm_head_two_gemm_dw=not bool(args.lm_head_one_gemm_dw),
         )
         model.load_state_dict(resumed["model"], strict=True)
         opt = FastBF16MasterMuon(
@@ -1428,6 +1448,11 @@ def run_a5_s4(args: argparse.Namespace) -> None:
             tokenizer_dir=None if lut_ov is not None else args.tokenizer_dir,
             seed=args.seed, z_loss_weight=args.z_loss_weight,
             canon_lut_override=lut_ov, canon_unique_override=uniq_ov,
+            use_mxfp8_moe=bool(args.use_mxfp8_moe),
+            use_mxfp8_lm_head=bool(args.use_mxfp8_lm_head),
+            scale_alg=int(args.scale_alg),
+            lm_head_chunk_tokens=int(args.lm_head_chunk_tokens),
+            lm_head_two_gemm_dw=not bool(args.lm_head_one_gemm_dw),
         )
         model_s3.load_state_dict(handoff["model"], strict=True)
         del handoff
@@ -1505,11 +1530,27 @@ def run_a5_s4(args: argparse.Namespace) -> None:
     try:
         for step in range(start_step + 1, total_steps + 1):
             in_cooldown = (decay_steps > 0 and step > cooldown_start)
-            use_mx = bool(args.use_mxfp8_hid) and not in_cooldown
-            if fast_cfg.use_mxfp8_linear != use_mx:
-                fast_cfg.use_mxfp8_linear = use_mx
+            use_mx_hid = bool(args.use_mxfp8_hid) and not in_cooldown
+            use_mx_moe = bool(args.use_mxfp8_moe) and not in_cooldown
+            use_mx_lm = bool(args.use_mxfp8_lm_head) and not in_cooldown
+            if (
+                fast_cfg.use_mxfp8_linear != use_mx_hid
+                or fast_cfg.use_mxfp8_moe != use_mx_moe
+                or fast_cfg.use_mxfp8_lm_head != use_mx_lm
+            ):
+                fast_cfg.use_mxfp8_linear = use_mx_hid
+                fast_cfg.use_mxfp8_moe = use_mx_moe
+                fast_cfg.use_mxfp8_lm_head = use_mx_lm
+                eng_mods = getattr(model.model, "engram_modules", None)
+                if eng_mods is not None:
+                    for eng in eng_mods.values():
+                        eng.use_mxfp8_proj = use_mx_hid
                 GLOBAL_MX_CACHE.clear()
-                print(f"[PRECISION] step={step} use_mxfp8_linear={use_mx}", flush=True)
+                print(
+                    f"[PRECISION] step={step} use_mxfp8_linear={use_mx_hid} "
+                    f"use_mxfp8_moe={use_mx_moe} use_mxfp8_lm_head={use_mx_lm}",
+                    flush=True,
+                )
             lr = _compute_wsd_lr(step, total_steps, 0, decay_steps, args.lr_max, args.lr_min, rewarm_pts)
             gamma = 0.0 if in_cooldown else float(args.router_bias_gamma)
             opt.set_lr(lr)
