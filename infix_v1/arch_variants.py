@@ -121,6 +121,11 @@ class ArchConfig:
     fast_mhc_mixout: bool = False
     fast_mhc_deferred_rms: bool = False
 
+    # Phase 5 Ascend 950 TileLang + deepseek-ai/TileKernels toggles (default False)
+    fast_mhc_tilelang: bool = False
+    fast_canon_tilelang: bool = False
+    fast_engram_tilelang: bool = False
+
 
 def build_canonical_vocab_lut(
     tokenizer_dir: Optional[str | Path],
@@ -208,6 +213,7 @@ class MHCSublayer(nn.Module):
         self.use_fast_mixin: bool = False
         self.use_fast_mixout: bool = False
         self.use_fast_deferred_rms: bool = False
+        self.use_fast_tilelang: bool = False
 
     def compute_H(
         self, x_streams: torch.Tensor
@@ -215,7 +221,14 @@ class MHCSublayer(nn.Module):
         B, S, n, C = x_streams.shape
         x_flat = x_streams.reshape(B, S, n * C)
         w = self.phi.weight if self.phi.weight.dtype == x_flat.dtype else self.phi.weight.to(x_flat.dtype)
-        if self.use_fast_deferred_rms and x_flat.device.type == "npu" and x_flat.dtype == torch.bfloat16:
+        if self.use_fast_tilelang and n == 4 and x_flat.device.type == "npu" and x_flat.dtype == torch.bfloat16:
+            from .tilelang_ascend_ops import HAS_TILELANG_ASCEND, TileLangDeferredRMSLinear
+            if HAS_TILELANG_ASCEND:
+                proj = TileLangDeferredRMSLinear.apply(x_flat.reshape(B * S, n * C), w).view(B, S, -1)
+            else:
+                ones = self._rms_ones if self._rms_ones.dtype == x_flat.dtype else self._rms_ones.to(x_flat.dtype)
+                proj = F.linear(torch_npu.npu_rms_norm(x_flat, ones, epsilon=1e-6)[0], w)
+        elif self.use_fast_deferred_rms and x_flat.device.type == "npu" and x_flat.dtype == torch.bfloat16:
             from .fast_grand_max import TritonDeferredRMSLinear
             proj = TritonDeferredRMSLinear.apply(x_flat.reshape(B * S, n * C), w).view(B, S, -1)
         else:
@@ -226,6 +239,22 @@ class MHCSublayer(nn.Module):
                 inv_rms = torch.rsqrt(x_flat.float().pow(2).mean(dim=-1, keepdim=True) + 1e-6)
                 x_norm = (x_flat.float() * inv_rms).to(x_flat.dtype)
             proj = F.linear(x_norm, w)
+
+        if self.use_fast_tilelang and n == 4 and x_flat.device.type == "npu" and proj.dtype == torch.bfloat16:
+            from .tilelang_ascend_ops import HAS_TILE_KERNELS, TileLangMHCSinkhorn
+            if HAS_TILE_KERNELS:
+                H_pre, H_post, m = TileLangMHCSinkhorn.apply(
+                    proj, self.alpha_pre, self.alpha_post, self.alpha_res,
+                    self.b_pre, self.b_post, self.b_res, self.sinkhorn_iters,
+                )
+                if self.record_telemetry:
+                    with torch.no_grad():
+                        md = m.detach().float()
+                        self.last_diag_mean = md.diagonal(dim1=-2, dim2=-1).mean()
+                        row_err = (md.sum(dim=-1) - 1.0).abs().amax()
+                        col_err = (md.sum(dim=-2) - 1.0).abs().amax()
+                        self.last_sinkhorn_err = torch.maximum(row_err, col_err)
+                return H_pre, H_post, m
 
         if self.use_fast_sinkhorn and n == 4 and x_flat.device.type == "npu" and proj.dtype == torch.bfloat16:
             from .fast_grand_max import TritonMHCSinkhorn
@@ -267,10 +296,37 @@ class MHCSublayer(nn.Module):
 
         return H_pre, H_post, m
 
+    def pre_mix(
+        self, x_streams: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if self.use_fast_tilelang and self.n == 4 and x_streams.device.type == "npu" and x_streams.dtype == torch.bfloat16:
+            from .tilelang_ascend_ops import HAS_TILE_KERNELS, TileLangMHCPre
+            if HAS_TILE_KERNELS:
+                w = self.phi.weight if self.phi.weight.dtype == x_streams.dtype else self.phi.weight.to(x_streams.dtype)
+                x_in, H_post, m = TileLangMHCPre.apply(
+                    x_streams, w,
+                    self.alpha_pre, self.alpha_post, self.alpha_res,
+                    self.b_pre, self.b_post, self.b_res, self.sinkhorn_iters,
+                )
+                if self.record_telemetry:
+                    with torch.no_grad():
+                        md = m.detach().float()
+                        self.last_diag_mean = md.diagonal(dim1=-2, dim2=-1).mean()
+                        row_err = (md.sum(dim=-1) - 1.0).abs().amax()
+                        col_err = (md.sum(dim=-2) - 1.0).abs().amax()
+                        self.last_sinkhorn_err = torch.maximum(row_err, col_err)
+                return x_in, H_post, m
+        H_pre, H_post, H_res = self.compute_H(x_streams)
+        return self.mix_in(x_streams, H_pre), H_post, H_res
+
     def mix_in(self, x_streams: torch.Tensor, H_pre: torch.Tensor) -> torch.Tensor:
         if self.use_fast_mixin and self.n == 4 and x_streams.device.type == "npu" and x_streams.dtype == torch.bfloat16:
             from .fast_grand_max import TritonMHCMixIn
             return TritonMHCMixIn.apply(x_streams, H_pre)
+        if self.use_fast_tilelang and self.n == 4 and x_streams.device.type == "npu" and x_streams.dtype == torch.bfloat16:
+            from .tilelang_ascend_ops import HAS_TILE_KERNELS, TileLangMHCMixIn
+            if HAS_TILE_KERNELS:
+                return TileLangMHCMixIn.apply(x_streams, H_pre)
         return (H_pre.to(x_streams.dtype).unsqueeze(-1) * x_streams).sum(dim=2)
 
     def mix_out(
@@ -280,6 +336,10 @@ class MHCSublayer(nn.Module):
         H_res: torch.Tensor,
         H_post: torch.Tensor,
     ) -> torch.Tensor:
+        if self.use_fast_tilelang and self.n == 4 and x_streams.device.type == "npu" and x_streams.dtype == torch.bfloat16:
+            from .tilelang_ascend_ops import HAS_TILE_KERNELS, TileLangMHCPost
+            if HAS_TILE_KERNELS:
+                return TileLangMHCPost.apply(x_streams, y, H_res, H_post)
         if self.use_fast_mixout and self.n == 4 and x_streams.device.type == "npu" and x_streams.dtype == torch.bfloat16:
             from .fast_grand_max import TritonMHCMixOut
             return TritonMHCMixOut.apply(x_streams, y, H_res, H_post)
@@ -361,6 +421,7 @@ class EngramModule(nn.Module):
         self.record_telemetry: bool = True
         self.use_bf16_gate: bool = False
         self.use_mxfp8_proj: bool = False
+        self.use_fast_tilelang: bool = False
         self.last_gate_mean: Optional[torch.Tensor] = None
         self.last_gate_std: Optional[torch.Tensor] = None
 
@@ -431,12 +492,30 @@ class EngramModule(nn.Module):
                 alpha = torch.sigmoid((hn.float() * k.float()).sum(dim=-1, keepdim=True) * self.gate_scale)
                 gated = alpha.to(x.dtype) * v.unsqueeze(2)
             g_norm = self.norm_v(gated)
-            g_t = g_norm.permute(0, 2, 3, 1).reshape(B * n, C, S)
-            g_pad = F.pad(g_t, (self.conv_k - 1, 0))
-            wc = self.conv.weight if self.conv.weight.dtype == g_pad.dtype else self.conv.weight.to(g_pad.dtype)
-            cv = F.conv1d(g_pad, wc, bias=None, groups=C)
-            cv = cv.view(B, n, C, S).permute(0, 3, 1, 2)
-            out = gated + F.silu(cv)
+            wc = self.conv.weight if self.conv.weight.dtype == g_norm.dtype else self.conv.weight.to(g_norm.dtype)
+            if (
+                self.use_fast_tilelang
+                and self.conv_k == 4
+                and n == 4
+                and g_norm.device.type == "npu"
+                and g_norm.dtype == torch.bfloat16
+                and C % 128 == 0
+                and S % 4 == 0
+            ):
+                from .tilelang_ascend_ops import HAS_TILELANG_ASCEND, TileLangEngramConv1dK4
+                if HAS_TILELANG_ASCEND:
+                    out = TileLangEngramConv1dK4.apply(g_norm, wc, gated)
+                else:
+                    g_t = g_norm.permute(0, 2, 3, 1).reshape(B * n, C, S)
+                    g_pad = F.pad(g_t, (self.conv_k - 1, 0))
+                    cv = F.conv1d(g_pad, wc, bias=None, groups=C).view(B, n, C, S).permute(0, 3, 1, 2)
+                    out = gated + F.silu(cv)
+            else:
+                g_t = g_norm.permute(0, 2, 3, 1).reshape(B * n, C, S)
+                g_pad = F.pad(g_t, (self.conv_k - 1, 0))
+                cv = F.conv1d(g_pad, wc, bias=None, groups=C)
+                cv = cv.view(B, n, C, S).permute(0, 3, 1, 2)
+                out = gated + F.silu(cv)
 
         if self.record_telemetry:
             with torch.no_grad():
@@ -488,11 +567,23 @@ class CanonLayer(nn.Module):
             bias=False,
         )
         nn.init.zeros_(self.conv.weight)
+        self.use_fast_tilelang: bool = False
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        wc = self.conv.weight if self.conv.weight.dtype == x.dtype else self.conv.weight.to(x.dtype)
+        if (
+            self.use_fast_tilelang
+            and self.kernel_size == 4
+            and x.device.type == "npu"
+            and x.dtype == torch.bfloat16
+            and self.hidden_size % 128 == 0
+            and x.shape[1] % 16 == 0
+        ):
+            from .tilelang_ascend_ops import HAS_TILELANG_ASCEND, TileLangCanonConv1dK4
+            if HAS_TILELANG_ASCEND:
+                return TileLangCanonConv1dK4.apply(x, wc, True)
         xt = x.transpose(1, 2)
         xp = F.pad(xt, (self.kernel_size - 1, 0))
-        wc = self.conv.weight if self.conv.weight.dtype == xp.dtype else self.conv.weight.to(xp.dtype)
         y = F.conv1d(xp, wc, bias=None, groups=self.hidden_size).transpose(1, 2)
         return x + y
 
@@ -618,13 +709,11 @@ def _run_layer_with_optional_mhc(
         h = h + _apply_layer_ffn(layer, h)
         return h
 
-    H_pre, H_post, H_res = layer.mhc_attn.compute_H(h)
-    x_in = layer.mhc_attn.mix_in(h, H_pre)
+    x_in, H_post, H_res = layer.mhc_attn.pre_mix(h)
     attn_out = _apply_layer_attn(layer, x_in, position_ids, cache_position, **kwargs)
     h = layer.mhc_attn.mix_out(h, attn_out, H_res, H_post)
 
-    H_pre, H_post, H_res = layer.mhc_ffn.compute_H(h)
-    x_in = layer.mhc_ffn.mix_in(h, H_pre)
+    x_in, H_post, H_res = layer.mhc_ffn.pre_mix(h)
     ffn_out = _apply_layer_ffn(layer, x_in)
     h = layer.mhc_ffn.mix_out(h, ffn_out, H_res, H_post)
     return h
@@ -668,6 +757,7 @@ def apply_arch_variants(
                 sub.use_fast_mixin = bool(arch_cfg.fast_mhc_mixin)
                 sub.use_fast_mixout = bool(arch_cfg.fast_mhc_mixout)
                 sub.use_fast_deferred_rms = bool(arch_cfg.fast_mhc_deferred_rms)
+                sub.use_fast_tilelang = bool(arch_cfg.fast_mhc_tilelang)
 
     # 1b. Kimi Block AttnRes
     if arch_cfg.use_attnres:
@@ -708,6 +798,8 @@ def apply_arch_variants(
                 layer.canon_a = CanonLayer(hidden_size, arch_cfg.canon_kernel).to(device=device, dtype=torch.bfloat16)
             if not hasattr(layer, "canon_c"):
                 layer.canon_c = CanonLayer(hidden_size, arch_cfg.canon_kernel).to(device=device, dtype=torch.bfloat16)
+            layer.canon_a.use_fast_tilelang = bool(arch_cfg.fast_canon_tilelang)
+            layer.canon_c.use_fast_tilelang = bool(arch_cfg.fast_canon_tilelang)
 
     # 1e. Value Residual (separate first-Full & first-SWA anchors)
     if arch_cfg.use_value_res:
@@ -769,6 +861,7 @@ def apply_arch_variants(
                     nm.forward = types.MethodType(fast_rms_norm_forward, nm)
                 eng_mod.use_bf16_gate = bool(arch_cfg.fast_engram_bf16_gate)
                 eng_mod.use_mxfp8_proj = bool(arch_cfg.fast_engram_mxfp8)
+            eng_mod.use_fast_tilelang = bool(arch_cfg.fast_engram_tilelang)
             engram_dict[str(layer_idx)] = eng_mod
         inner.engram_modules = engram_dict
         inner._engram_sites = sites

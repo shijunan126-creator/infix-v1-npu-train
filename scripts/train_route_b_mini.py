@@ -476,6 +476,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--lm-head-chunk-tokens", type=int, default=0)
     p.add_argument("--lm-head-one-gemm-dw", action="store_true")
     p.add_argument("--fast-mhc-sinkhorn", action="store_true")
+    p.add_argument("--fast-mhc-tilelang", action="store_true")
+    p.add_argument("--fast-canon-tilelang", action="store_true")
+    p.add_argument("--fast-engram-tilelang", action="store_true")
     p.add_argument("--warmup-steps", type=int, default=500)
     p.add_argument("--decay-ratio", type=float, default=0.0)
     p.add_argument("--lr-max", type=float, default=3.0e-4)
@@ -1397,6 +1400,9 @@ def run_a5_s4(args: argparse.Namespace) -> None:
     a5_flags = dict(A5_FAST_FLAGS)
     a5_flags["fast_engram_mxfp8"] = bool(args.use_mxfp8_hid)
     a5_flags["fast_mhc_sinkhorn"] = bool(args.fast_mhc_sinkhorn)
+    a5_flags["fast_mhc_tilelang"] = bool(args.fast_mhc_tilelang)
+    a5_flags["fast_canon_tilelang"] = bool(args.fast_canon_tilelang)
+    a5_flags["fast_engram_tilelang"] = bool(args.fast_engram_tilelang)
 
     resumed = _load_resume_ckpt(ckpt_dir, args.resume)
     if resumed is not None:

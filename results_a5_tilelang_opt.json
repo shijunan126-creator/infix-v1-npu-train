@@ -1,0 +1,235 @@
+{
+  "generated_at": "2027-01-02T09:56:00+08:00",
+  "hardware": {
+    "device": "Ascend950PR_9579",
+    "arch": "x86_64",
+    "total_mem_gb": 132.24,
+    "pytorch_hbm_capacity_gib": 123.16,
+    "hdk_driver": "25.7.rc1.10"
+  },
+  "software_isolated": {
+    "cann_path": "/workspace/ascend-9.3",
+    "cann_version": "9.3.0.beta2",
+    "venv_path": "/workspace/venv-cann93",
+    "env_script": "/workspace/env_cann93.sh",
+    "default_image_cann_untouched": "/home/developer/Ascend/cann-9.0.0-beta.2",
+    "torch": "2.10.0+cpu",
+    "torch_npu": "2.10.0.post8",
+    "triton": "3.6.0",
+    "triton_ascend": "3.6.0.post4",
+    "tilelang": "0.1.16",
+    "tilelang_cache_dir": "/workspace/.tilelang_cache",
+    "tilelang_default_target": "ascend",
+    "tile_kernels_repo": "deepseek-ai/TileKernels",
+    "tile_kernels_path": "/workspace/src/TileKernels"
+  },
+  "empirical_peaks": {
+    "matmul_8192_bf16_tflops": 373.1,
+    "matmul_8192_mxfp8_tflops": 742.8,
+    "published_bf16_ref_tflops": 500.0,
+    "hbm_copy_bandwidth_gbps": 1376.2
+  },
+  "component_microbenchmarks_mbs16_s2048_n4_c1024": {
+    "mhc_post_tilekernels": {
+      "fwd_ms": 0.404,
+      "bwd_ms": 0.656,
+      "tot_ms": 1.06,
+      "x20_ms_per_mb": 21.2,
+      "triton_x20_ms_per_mb": 43.7,
+      "speedup": 2.07,
+      "cos": 1.0
+    },
+    "mhc_sinkhorn_tilekernels_k10": {
+      "fwd_ms": 0.167,
+      "bwd_ms": 0.215,
+      "tot_ms": 0.382,
+      "x20_ms_per_mb": 7.6,
+      "triton_x20_ms_per_mb": 23.6,
+      "speedup": 3.1,
+      "cos_rand": 1.0,
+      "cos_init4_eps1e12": 0.9999999,
+      "cos_sharp8_eps1e12": 1.0
+    },
+    "mhc_gate_fused_tilelang": {
+      "fwd_ms": 0.026,
+      "x20_fwd_ms_per_mb": 0.5,
+      "cos_hp": 1.0,
+      "cos_ho": 1.0,
+      "cos_hr": 0.9999995,
+      "cos_dp": 1.0,
+      "rel_dap": 0.0,
+      "rel_dao": 1.11e-7,
+      "rel_dar": 0.00161,
+      "cos_dbp": 1.0,
+      "cos_dbo": 1.0,
+      "cos_dbr": 0.9999992
+    },
+    "mhc_pre_fused_tilelang": {
+      "fwd_ms": 0.883,
+      "bwd_ms": 2.104,
+      "tot_ms": 2.988,
+      "x20_ms_per_mb": 59.8,
+      "split_triton_mixin_x20_ms_per_mb": 71.1,
+      "saved_ms_per_mb": 11.3,
+      "cos_out": 0.9999932,
+      "cos_dx": 0.9999914,
+      "cos_dy": 0.9999946,
+      "cos_grad_phi": 0.9999865,
+      "cos_grad_b_pre": 0.9999998,
+      "cos_grad_b_post": 0.9999958,
+      "cos_grad_b_res": 0.9999995,
+      "rel_grad_alpha_pre": 0.00186,
+      "rel_grad_alpha_post": 0.00317,
+      "rel_grad_alpha_res": 0.00595,
+      "finite": true
+    },
+    "mhc_pre_apply_mix_tilekernels": {
+      "fwd_ms": 0.239,
+      "bwd_ms": 0.596,
+      "tot_ms": 0.835,
+      "triton_mixin_ms": 0.757,
+      "decision": "replaced by fused TileLangMHCPre (T1b gave finite=false with TileKernels pre_apply_mix)"
+    },
+    "canon_causal_conv1d_k4_tilelang_tiles16": {
+      "fwd_ms": 0.064,
+      "bwd_ms": 0.144,
+      "tot_ms": 0.208,
+      "x20_ms_per_mb": 4.2,
+      "f_conv1d_tot_ms": 1.668,
+      "f_conv1d_x20_ms_per_mb": 33.4,
+      "speedup": 8.01,
+      "cos_y": 0.999999,
+      "cos_dx": 0.999999,
+      "cos_dw": 0.9999999
+    },
+    "engram_conv1d_k4_bwd_tilelang_1stream_tiles16": {
+      "bwd_ms": 1.536,
+      "x2_ms_per_mb": 3.1,
+      "old_tiles2_x2_ms_per_mb": 20.97,
+      "speedup_vs_old_tiles2": 6.8,
+      "cos_dx": 0.9999964,
+      "cos_dw": 0.9999969
+    },
+    "engram_hash_tilekernels": {
+      "ms_2layers_32768tok": 0.012
+    }
+  },
+  "round1_reference_262144_tok_per_step": {
+    "B0_bf16_sk0_m8g16": {"step_ms": 6696.9, "tps": 39144.0, "hbm_gb": 55.47, "mfu_lm_373": 27.82, "mfu_lm_500": 20.76, "tflops_lm": 103.8},
+    "B12_opt_m16g8_c16384": {"step_ms": 5583.1, "tps": 46953.0, "hbm_gb": 85.15, "mfu_lm_373": 33.37, "mfu_lm_500": 24.9, "tflops_lm": 124.5},
+    "B16_opt_m16g8_c32768": {"step_ms": 5580.9, "tps": 46971.0, "hbm_gb": 93.6, "mfu_lm_373": 33.38, "mfu_lm_500": 24.91, "tflops_lm": 124.6},
+    "REF_vanilla_mini_10L_m16g8_c8192": {"step_ms": 3210.3, "tps": 81658.0, "hbm_gb": 58.12, "mfu_lm_373": 56.56, "mfu_lm_500": 42.2, "tflops_lm": 211.0}
+  },
+  "round2_tilelang_ladder_262144_tok_per_step": [
+    {"label": "T0_r1_best_m16g8_c16384", "mbs": 16, "ga": 8, "lm_chunk": 16384, "step_ms": 5584.9, "tps": 46938.0, "hbm_gb": 85.15, "mfu_lm_373": 33.36, "finite": true},
+    {"label": "T1_tl_mhc_trimixin_m16g8_c16384", "mbs": 16, "ga": 8, "lm_chunk": 16384, "step_ms": 5210.4, "tps": 50311.0, "hbm_gb": 85.04, "mfu_lm_373": 35.76, "finite": true},
+    {"label": "T1b_tl_mhc_tlmixin_m16g8_c16384", "mbs": 16, "ga": 8, "lm_chunk": 16384, "step_ms": 5229.8, "tps": 50125.0, "hbm_gb": 85.04, "mfu_lm_373": 35.62, "finite": false, "note": "rejected: TileKernels mhc_pre_apply_mix caused non-finite"},
+    {"label": "T2_plus_tl_canon_m16g8_c16384", "mbs": 16, "ga": 8, "lm_chunk": 16384, "step_ms": 4899.6, "tps": 53503.0, "hbm_gb": 85.04, "mfu_lm_373": 38.03, "finite": true},
+    {"label": "T3_all_tl_m16g8_c16384", "mbs": 16, "ga": 8, "lm_chunk": 16384, "step_ms": 4806.4, "tps": 54541.0, "hbm_gb": 84.29, "mfu_lm_373": 38.76, "finite": true},
+    {"label": "T4_all_tl_m16g8_c32768", "mbs": 16, "ga": 8, "lm_chunk": 32768, "step_ms": 4800.9, "tps": 54603.0, "hbm_gb": 92.74, "mfu_lm_373": 38.81, "finite": true},
+    {"label": "T5_all_tl_m32g4_c4096", "mbs": 32, "ga": 4, "lm_chunk": 4096, "step_ms": 4806.1, "tps": 54543.0, "hbm_gb": 114.3, "mfu_lm_373": 38.76, "finite": true},
+    {"label": "T6_all_tl_m8g16_c16384", "mbs": 8, "ga": 16, "lm_chunk": 16384, "step_ms": 4950.2, "tps": 52957.0, "hbm_gb": 59.31, "mfu_lm_373": 37.64, "finite": true},
+    {"label": "T7_fused_tl_m16g8_c16384", "mbs": 16, "ga": 8, "lm_chunk": 16384, "step_ms": 4756.8, "tps": 55110.0, "hbm_gb": 84.26, "tflops_lm": 146.1, "mfu_lm_373": 39.17, "mfu_lm_500": 29.23, "mfu_ne_373": 21.57, "finite": true, "note": "fused mHC gate + 1-stream engram conv bwd"},
+    {"label": "T8_fused_tl_m16g8_c32768", "mbs": 16, "ga": 8, "lm_chunk": 32768, "step_ms": 4749.6, "tps": 55193.0, "hbm_gb": 92.71, "tflops_lm": 146.4, "mfu_lm_373": 39.23, "mfu_lm_500": 29.27, "mfu_ne_373": 21.6, "finite": true},
+    {"label": "T9_fused_tl_m32g4_c4096", "mbs": 32, "ga": 4, "lm_chunk": 4096, "step_ms": 4754.6, "tps": 55134.0, "hbm_gb": 114.24, "tflops_lm": 146.2, "mfu_lm_373": 39.18, "mfu_lm_500": 29.24, "mfu_ne_373": 21.58, "finite": true},
+    {"label": "T10_mhcpre_tl_m16g8_c16384", "mbs": 16, "ga": 8, "lm_chunk": 16384, "step_ms": 4588.4, "tps": 57131.0, "hbm_gb": 84.26, "tflops_lm": 151.5, "mfu_lm_373": 40.6, "mfu_lm_500": 30.3, "mfu_ne_373": 22.36, "finite": true, "note": "recommended: TileLangMHCPre, 38.9G HBM headroom, +45.9% vs B0, +21.6% vs B16"},
+    {"label": "T11_mhcpre_tl_m16g8_c32768", "mbs": 16, "ga": 8, "lm_chunk": 32768, "step_ms": 4585.5, "tps": 57168.0, "hbm_gb": 92.71, "tflops_lm": 151.6, "mfu_lm_373": 40.63, "mfu_lm_500": 30.32, "mfu_ne_373": 22.37, "finite": true},
+    {"label": "T12_mhcpre_tl_m32g4_c4096", "mbs": 32, "ga": 4, "lm_chunk": 4096, "step_ms": 4583.8, "tps": 57190.0, "hbm_gb": 114.24, "tflops_lm": 151.6, "mfu_lm_373": 40.65, "mfu_lm_500": 30.33, "mfu_ne_373": 22.38, "finite": true, "note": "peak throughput: +46.1% vs B0, +21.8% vs B16"}
+  ],
+  "t7_profiler_highlights": {
+    "note": "schedule(wait=0,warmup=1,active=1) captured warmup bwd + active fwd + active bwd (wall span 949.86 ms, sum dur 948.38 ms); bwd kernel counts are 2x single microbatch",
+    "top_kernels": [
+      {"name": "aclnnQuantMatmulV5", "ms": 161.12, "cnt": 230},
+      {"name": "aclnnAdd", "ms": 102.88, "cnt": 315},
+      {"name": "aclnnFlashAttentionScoreGradV4", "ms": 63.94, "cnt": 20},
+      {"name": "aclnnGroupedMatmulV4", "ms": 59.61, "cnt": 90},
+      {"name": "aclnnMul", "ms": 50.23, "cnt": 475},
+      {"name": "RmsNormGrad", "ms": 48.8, "cnt": 94},
+      {"name": "mhc_post_bwd_asc_kernel", "ms": 40.48, "cnt": 40},
+      {"name": "_tl_rms_lin_bwd_dx_asc_kernel", "ms": 32.08, "cnt": 40},
+      {"name": "_mhc_mixin_bwd_kernel", "ms": 27.05, "cnt": 40},
+      {"name": "aclnnCat_ConcatD", "ms": 10.04, "cnt": 40},
+      {"name": "_tl_engram_conv_k4_bwd_asc_kernel", "ms": 9.25, "cnt": 4},
+      {"name": "mhc_sinkhorn_bwd_asc_kernel", "ms": 8.65, "cnt": 40}
+    ],
+    "action_taken": "Fused DeferredRMSLinear + Gate + Sinkhorn + MixIn into TileLangMHCPre, eliminating _mhc_mixin_fwd/bwd, standalone _tl_rms_lin_bwd_dx, and 20 full-size [B,S,4,C] autograd Add gradient merges (-168.4 ms/step = -21.0 ms/mb end-to-end: T7 4756.8 -> T10 4588.4 ms)"
+  },
+  "parity_20step_4arm_m8g2_s2048": {
+    "seed": 1234,
+    "lr": 0.0003,
+    "z_loss_weight": 0.0001,
+    "batch_type": "deterministic structured repeating 16-token pattern with position drift (steep -9.29-nat drop over 20 steps)",
+    "arms": {
+      "A_pure_bf16_ref": {
+        "all_finite": true,
+        "guard_before": true,
+        "guard_after": true,
+        "elapsed_s": 28.95,
+        "step1_loss": 11.826418,
+        "step5_loss": 10.074404,
+        "step10_loss": 7.808106,
+        "step15_loss": 4.901697,
+        "step20_loss": 2.534703,
+        "step20_z_loss": 0.011266,
+        "step20_grad_norm": 3.25169
+      },
+      "D_pure_bf16_tilelang": {
+        "all_finite": true,
+        "guard_before": true,
+        "guard_after": true,
+        "step1_loss": 11.826419,
+        "step5_loss": 10.074403,
+        "step10_loss": 7.823732,
+        "step15_loss": 4.901699,
+        "step20_loss": 2.550327,
+        "step20_grad_norm": 3.27953,
+        "step20_diff_vs_A": 0.015624,
+        "note": "exactly 1 BF16 ULP (2^-6 = 0.015625) at magnitude 2.5"
+      },
+      "B_mxfp8_triton_r1": {
+        "all_finite": true,
+        "guard_before": true,
+        "guard_after": true,
+        "step1_loss": 11.826418,
+        "step5_loss": 10.07442,
+        "step10_loss": 7.823731,
+        "step15_loss": 4.932955,
+        "step20_loss": 2.581572,
+        "step20_grad_norm": 3.22672,
+        "step20_diff_vs_A": 0.046869,
+        "note": "3 BF16 ULPs"
+      },
+      "C_mxfp8_tilelang_r2": {
+        "all_finite": true,
+        "guard_before": true,
+        "guard_after": true,
+        "elapsed_s": 22.33,
+        "step1_loss": 11.826418,
+        "step5_loss": 10.074418,
+        "step10_loss": 7.85499,
+        "step15_loss": 4.964206,
+        "step20_loss": 2.612815,
+        "step20_z_loss": 0.011252,
+        "step20_grad_norm": 3.23081,
+        "step20_diff_vs_A": 0.078112,
+        "step20_diff_vs_B": 0.031243,
+        "step20_grad_norm_ratio_vs_A": 0.9936,
+        "note": "5 BF16 ULPs vs A (0.84% of 9.29-nat drop), 2 BF16 ULPs vs B"
+      }
+    }
+  },
+  "recommended_a5_s4_flags": [
+    "--use-mxfp8-hid",
+    "--use-mxfp8-moe",
+    "--use-mxfp8-lm-head",
+    "--scale-alg 1",
+    "--lm-head-chunk-tokens 16384",
+    "--lm-head-one-gemm-dw",
+    "--fast-mhc-sinkhorn",
+    "--fast-mhc-tilelang",
+    "--fast-canon-tilelang",
+    "--fast-engram-tilelang",
+    "--mbs 16",
+    "--ga 8"
+  ]
+}
